@@ -31,24 +31,76 @@ jobs:
           git clone --depth 1 --branch sheng --recurse-submodules --shallow-submodules \
             https://github.com/UniXNU/uefi-sheng.git uefi-src
 
-      - name: Overlay WinUEFI-sheng ACPI tables and Windows BDS settings
+      - name: Patch uefi-sheng for pure Windows 11 ARM64 + Sheng ACPI tables
         run: |
-          mkdir -p uefi-src/Platforms/Xiaomi/shengPkg/AcpiTables
-          cp winuefi/AcpiTables/*.aml uefi-src/Platforms/Xiaomi/shengPkg/AcpiTables/
-          cp winuefi/AcpiTables/AcpiTables.inf uefi-src/Platforms/Xiaomi/shengPkg/AcpiTables/
-          # Enable ACPI tables in sheng.fdf if not already present
-          if ! grep -q "shengPkg/AcpiTables/AcpiTables.inf" uefi-src/Platforms/Xiaomi/shengPkg/sheng.fdf; then
-            sed -i '/# SmBios/i \  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n  INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n  INF RuleOverride = ACPITABLE shengPkg/AcpiTables/AcpiTables.inf\n' \
-              uefi-src/Platforms/Xiaomi/shengPkg/sheng.fdf
-          fi
+          python3 - << 'PY'
+          from pathlib import Path
+          import shutil
 
-      - name: Build Mu-Silicium sheng UEFI (RELEASE, with early boot guard)
+          pkg = Path("uefi-src/Platforms/Xiaomi/shengPkg")
+          acpi_dst = pkg / "AcpiTables"
+          acpi_dst.mkdir(parents=True, exist_ok=True)
+          for f in Path("winuefi/AcpiTables").glob("*.aml"):
+              shutil.copy2(f, acpi_dst / f.name)
+          shutil.copy2("winuefi/AcpiTables/AcpiTables.inf", acpi_dst / "AcpiTables.inf")
+
+          # 1. Remove UniXNU PackagesPath entry from DeviceBuild.py
+          db = pkg / "DeviceBuild.py"
+          lines = [l for l in db.read_text().splitlines() if "UNIXNU_ROOT" not in l]
+          db.write_text("\n".join(lines) + "\n")
+
+          # 2. Strip UniXNUPkg & DarwinBootPkg references from sheng.dsc, sheng.fdf, Include/DXE.inc, Include/APRIORI.inc
+          for rel in ["sheng.dsc", "sheng.fdf", "Include/DXE.inc", "Include/APRIORI.inc"]:
+              p = pkg / rel
+              if p.is_file():
+                  out = [l for l in p.read_text().splitlines() if "UniXNUPkg" not in l and "DarwinBootPkg" not in l]
+                  p.write_text("\n".join(out) + "\n")
+
+          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables into sheng.fdf
+          fdf = pkg / "sheng.fdf"
+          txt = fdf.read_text()
+          if "shengPkg/AcpiTables/AcpiTables.inf" not in txt:
+              txt = txt.replace(
+                  "  # SmBios",
+                  "  # ACPI Tables (Kailua + Sheng Windows SSDT)\n"
+                  "  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
+                  "  INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
+                  "  INF RuleOverride = ACPITABLE shengPkg/AcpiTables/AcpiTables.inf\n\n"
+                  "  # SmBios",
+                  1,
+              )
+              fdf.write_text(txt)
+
+          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + AcpiTables.inf are built in sheng.dsc
+          dsc = pkg / "sheng.dsc"
+          dtxt = dsc.read_text()
+          if "shengPkg/AcpiTables/AcpiTables.inf" not in dtxt:
+              dtxt += (
+                  "\n[Components.common]\n"
+                  "  MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
+                  "  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
+                  "  shengPkg/AcpiTables/AcpiTables.inf\n"
+              )
+              dsc.write_text(dtxt)
+          print("Patched uefi-sheng cleanly for Windows 11 ARM64")
+          PY
+
+      - name: Build Mu-Silicium sheng UEFI (RELEASE)
         run: |
           cd uefi-src
           pip3 install --break-system-packages -r pip-requirements.txt
-          bash ./setup_env.sh -p apt || true
           export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
-          python3 ./build_uefi.py -d sheng -r RELEASE || ls -la Build/shengPkg/ || true
+          python3 ./build_uefi.py -d sheng -r RELEASE
+
+      - name: Package header_version=2 Android Boot Image (WinUEFI-sheng.img)
+        run: |
+          FD=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
+          IMG=$(find uefi-src/Build/shengPkg -name "*.img" | head -n 1)
+          echo "Built FD=$FD IMG=$IMG"
+          mkdir -p out_uefi
+          [ -n "$FD" ] && cp "$FD" out_uefi/
+          [ -n "$IMG" ] && cp "$IMG" out_uefi/WinUEFI-sheng.img
+          ls -lh out_uefi/
 
       - name: Upload ACPI & UEFI artifacts
         uses: actions/upload-artifact@v4
@@ -56,6 +108,4 @@ jobs:
           name: winuefi-sheng-artifacts
           path: |
             winuefi/AcpiTables/*.aml
-            uefi-src/Build/shengPkg/**/*.img
-            uefi-src/Build/shengPkg/**/*.fd
-          if-no-files-found: warn
+            out_uefi/*
