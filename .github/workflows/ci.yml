@@ -90,9 +90,9 @@ jobs:
               )
               fdf.write_text(txt)
 
-          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + Open-Source UFS stack are built in sheng.dsc
+          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + Open-Source UFS stack + SHENG_BOOT_GUARD=1 are built in sheng.dsc
           dsc = pkg / "sheng.dsc"
-          dtxt = dsc.read_text()
+          dtxt = dsc.read_text().replace("DEFINE SHENG_BOOT_GUARD         = 0", "DEFINE SHENG_BOOT_GUARD         = 1")
           if "ShengUfsHcDxe.inf" not in dtxt:
               dtxt += (
                   "\n[LibraryClasses.common]\n"
