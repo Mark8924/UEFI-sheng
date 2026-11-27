@@ -154,6 +154,19 @@ jobs:
           assert old_init in utxt, "Failed to locate UfsFinishDeviceInitialization call in UfsPassThru.c!"
           ufs_pt.write_text(utxt.replace(old_init, new_init, 1))
 
+          # 5a3. Use SIMPLE task attribute (0x00, matching Linux ufshcd) instead of ORDERED (BIT0) in UfsInitCommandUpiu,
+          # and print OCS/Resp/Status/Lun/Cdb[0] if Target Failure ever occurs.
+          ufs_hci = Path("uefi-src/Mu_Basecore/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruHci.c")
+          htxt = ufs_hci.read_text().replace("\r\n", "\n")
+          htxt = htxt.replace("Flags = BIT0 | BIT6;", "Flags = BIT6;")
+          htxt = htxt.replace("Flags = BIT0 | BIT5;", "Flags = BIT5;")
+          htxt = htxt.replace("Flags = BIT0;", "Flags = 0;")
+          htxt = htxt.replace(
+              'DEBUG ((DEBUG_ERROR, "UfsExecScsiCmds() fails with Target Failure\\n"));',
+              'DEBUG ((DEBUG_ERROR, "UfsExecScsiCmds() TargetFail LUN=%x CDB0=%x OCS=%x Resp=%x St=%x\\n", Lun, Packet->Cdb[0], TransReq->Trd->Ocs, Response->Response, Response->Status));',
+          )
+          ufs_hci.write_text(htxt)
+
           # 5b. Auto-boot Windows (\EFI\Microsoft\Boot\bootmgfw.efi or \EFI\Boot\bootaa64.efi) from ANY mounted FAT32 volume
           # (including Android 'super' or 'rescue' partitions whose GPT TypeGUID is not standard ESP).
           pbm_dir = Path("uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib")

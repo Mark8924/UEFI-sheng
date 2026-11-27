@@ -46,6 +46,8 @@ static SHENG_UFS_DEVICE_PATH mUfsDevicePath = {
 
 typedef struct {
   EFI_PHYSICAL_ADDRESS  HostAddr;
+  EFI_PHYSICAL_ADDRESS  BounceAddr;
+  UINTN                 BouncePages;
   UINTN                 Bytes;
   EDKII_UFS_HOST_CONTROLLER_OPERATION Op;
 } SHENG_UFS_MAP_INFO;
@@ -122,7 +124,11 @@ ShengUfsMap (
   OUT    VOID                                 **Mapping
   )
 {
-  SHENG_UFS_MAP_INFO  *Info;
+  SHENG_UFS_MAP_INFO    *Info;
+  EFI_PHYSICAL_ADDRESS  HostPhy;
+  EFI_PHYSICAL_ADDRESS  BounceAddr;
+  UINTN                 BouncePages;
+  EFI_STATUS            Status;
 
   if ((HostAddress == NULL) || (NumberOfBytes == NULL) || (DeviceAddress == NULL) || (Mapping == NULL)) {
     return EFI_INVALID_PARAMETER;
@@ -131,19 +137,43 @@ ShengUfsMap (
   if (Info == NULL) {
     return EFI_OUT_OF_RESOURCES;
   }
-  Info->HostAddr = (EFI_PHYSICAL_ADDRESS)(UINTN)HostAddress;
+  HostPhy        = (EFI_PHYSICAL_ADDRESS)(UINTN)HostAddress;
+  Info->HostAddr = HostPhy;
   Info->Bytes    = *NumberOfBytes;
   Info->Op       = Operation;
 
-  if (Operation == EdkiiUfsHcOperationBusMasterRead) {
-    WriteBackDataCacheRange (HostAddress, *NumberOfBytes);
+  if ((HostPhy + *NumberOfBytes) > 0x100000000ULL) {
+    BouncePages = EFI_SIZE_TO_PAGES (*NumberOfBytes);
+    if (BouncePages == 0) {
+      BouncePages = 1;
+    }
+    BounceAddr = 0xFFFFFFFFULL;
+    Status     = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, BouncePages, &BounceAddr);
+    if (EFI_ERROR (Status)) {
+      FreePool (Info);
+      return Status;
+    }
+    Info->BounceAddr  = BounceAddr;
+    Info->BouncePages = BouncePages;
+    if (Operation != EdkiiUfsHcOperationBusMasterWrite) {
+      CopyMem ((VOID *)(UINTN)BounceAddr, HostAddress, *NumberOfBytes);
+    } else {
+      ZeroMem ((VOID *)(UINTN)BounceAddr, *NumberOfBytes);
+    }
+    WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)BounceAddr, *NumberOfBytes);
+    MemoryFence ();
+    *DeviceAddress = BounceAddr;
   } else {
-    WriteBackInvalidateDataCacheRange (HostAddress, *NumberOfBytes);
+    if (Operation == EdkiiUfsHcOperationBusMasterRead) {
+      WriteBackDataCacheRange (HostAddress, *NumberOfBytes);
+    } else {
+      WriteBackInvalidateDataCacheRange (HostAddress, *NumberOfBytes);
+    }
+    MemoryFence ();
+    *DeviceAddress = HostPhy;
   }
-  MemoryFence ();
 
-  *DeviceAddress = Info->HostAddr;
-  *Mapping       = Info;
+  *Mapping = Info;
   return EFI_SUCCESS;
 }
 
@@ -161,7 +191,14 @@ ShengUfsUnmap (
     return EFI_SUCCESS;
   }
   Info = (SHENG_UFS_MAP_INFO *)Mapping;
-  if (Info->Op != EdkiiUfsHcOperationBusMasterRead) {
+  if (Info->BounceAddr != 0) {
+    InvalidateDataCacheRange ((VOID *)(UINTN)Info->BounceAddr, Info->Bytes);
+    MemoryFence ();
+    if (Info->Op != EdkiiUfsHcOperationBusMasterRead) {
+      CopyMem ((VOID *)(UINTN)Info->HostAddr, (VOID *)(UINTN)Info->BounceAddr, Info->Bytes);
+    }
+    gBS->FreePages (Info->BounceAddr, Info->BouncePages);
+  } else if (Info->Op != EdkiiUfsHcOperationBusMasterRead) {
     InvalidateDataCacheRange ((VOID *)(UINTN)Info->HostAddr, Info->Bytes);
   }
   MemoryFence ();
