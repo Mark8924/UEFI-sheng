@@ -63,7 +63,8 @@ jobs:
                       out.append(l)
                   p.write_text("\n".join(out) + "\n")
 
-          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables (FILE FREEFORM RAW .aml) into sheng.fdf
+          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables + Open-Source UFS Block I/O into sheng.fdf
+          shutil.copytree("winuefi/Drivers/ShengUfsHcDxe", pkg / "Drivers/ShengUfsHcDxe", dirs_exist_ok=True)
           fdf = pkg / "sheng.fdf"
           txt = fdf.read_text()
           if "7E374E25-8E01-4FEE-87F2-390C23C606CD" not in txt:
@@ -73,6 +74,11 @@ jobs:
               )
               txt = txt.replace(
                   "  # SmBios",
+                  "  # Open-Source SM8550 UFS Block I/O (zero vendor ClockDxe black-screen risk)\n"
+                  "  INF shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                  "  INF MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf\n"
+                  "  INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf\n"
+                  "  INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf\n\n"
                   "  # ACPI Tables (Kailua + Sheng Windows SSDT)\n"
                   "  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
                   "  INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
@@ -84,12 +90,16 @@ jobs:
               )
               fdf.write_text(txt)
 
-          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe are built in sheng.dsc
+          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + Open-Source UFS stack are built in sheng.dsc
           dsc = pkg / "sheng.dsc"
           dtxt = dsc.read_text()
-          if "AcpiPlatformDxe.inf" not in dtxt:
+          if "ShengUfsHcDxe.inf" not in dtxt:
               dtxt += (
                   "\n[Components.common]\n"
+                  "  shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                  "  MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf\n"
+                  "  MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf\n"
+                  "  MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf\n"
                   "  MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
                   "  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
               )
@@ -111,11 +121,23 @@ jobs:
       - name: Package header_version=2 Android Boot Image (WinUEFI-sheng.img)
         run: |
           FD=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
-          IMG=$(find uefi-src/Build/shengPkg -name "*.img" | head -n 1)
-          echo "Built FD=$FD IMG=$IMG"
+          echo "Built FD=$FD"
           mkdir -p out_uefi
-          [ -n "$FD" ] && cp "$FD" out_uefi/
-          [ -n "$IMG" ] && cp "$IMG" out_uefi/WinUEFI-sheng.img
+          cp "$FD" out_uefi/SILICIUM_UEFI.fd
+          gzip -9 -c "$FD" > out_uefi/uefi.fd.gz
+          cat out_uefi/uefi.fd.gz winuefi/Resources/sheng.dtb > out_uefi/uefi_kernel_dtb
+          mkbootimg \
+            --kernel out_uefi/uefi_kernel_dtb \
+            --dtb winuefi/Resources/sheng.dtb \
+            --base 0x00000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x02000000 \
+            --tags_offset 0x00000100 \
+            --dtb_offset 0x01f00000 \
+            --pagesize 4096 \
+            --header_version 2 \
+            -o out_uefi/WinUEFI-sheng.img
+          rm -f out_uefi/uefi.fd.gz out_uefi/uefi_kernel_dtb
           ls -lh out_uefi/
 
       - name: Upload ACPI & UEFI artifacts
