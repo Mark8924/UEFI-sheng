@@ -129,6 +129,31 @@ jobs:
                       sp.write_text(stxt)
                       assert "0x0060" in sp.read_text(), f"Failed to add UFS SID 0x0060 to {sec_rel}"
 
+          # 5a2. On UFS 4.0 already initialized by ABL (SkipLinkStartup=TRUE), a second SetFlag(fDeviceInit) returns
+          # OCS=0, QueryResp=0xFF (General Failure). Skip UfsFinishDeviceInitialization when SkipLinkStartup is set!
+          ufs_pt = Path("uefi-src/Mu_Basecore/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c")
+          utxt = ufs_pt.read_text().replace("\r\n", "\n")
+          old_init = (
+              "  Status = UfsFinishDeviceInitialization (Private);\n"
+              "  if (EFI_ERROR (Status)) {\n"
+              '    DEBUG ((DEBUG_ERROR, "Device failed to finish initialization, Status = %r\\n", Status));\n'
+              "    goto Error;\n"
+              "  }"
+          )
+          new_init = (
+              "  if ((mUfsHcPlatform == NULL) || !mUfsHcPlatform->SkipLinkStartup) {\n"
+              "    Status = UfsFinishDeviceInitialization (Private);\n"
+              "    if (EFI_ERROR (Status)) {\n"
+              '      DEBUG ((DEBUG_ERROR, "Device failed to finish initialization, Status = %r\\n", Status));\n'
+              "      goto Error;\n"
+              "    }\n"
+              "  } else {\n"
+              '    DEBUG ((DEBUG_ERROR, "UfsPassThru: SkipLinkStartup set, skipping redundant fDeviceInit\\n"));\n'
+              "  }"
+          )
+          assert old_init in utxt, "Failed to locate UfsFinishDeviceInitialization call in UfsPassThru.c!"
+          ufs_pt.write_text(utxt.replace(old_init, new_init, 1))
+
           # 5b. Auto-boot Windows (\EFI\Microsoft\Boot\bootmgfw.efi or \EFI\Boot\bootaa64.efi) from ANY mounted FAT32 volume
           # (including Android 'super' or 'rescue' partitions whose GPT TypeGUID is not standard ESP).
           pbm_dir = Path("uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib")
