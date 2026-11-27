@@ -128,17 +128,29 @@ jobs:
           cp "$FD" out_uefi/SILICIUM_UEFI.fd
           gzip -9 -c "$FD" > out_uefi/uefi.fd.gz
           cat out_uefi/uefi.fd.gz winuefi/Resources/sheng.dtb > out_uefi/uefi_kernel_dtb
-          mkbootimg \
-            --kernel out_uefi/uefi_kernel_dtb \
-            --dtb winuefi/Resources/sheng.dtb \
-            --base 0x00000000 \
-            --kernel_offset 0x00008000 \
-            --ramdisk_offset 0x02000000 \
-            --tags_offset 0x00000100 \
-            --dtb_offset 0x01f00000 \
-            --pagesize 4096 \
-            --header_version 2 \
-            -o out_uefi/WinUEFI-sheng.img
+          python3 - << 'PY'
+          import struct, hashlib
+          from pathlib import Path
+          k = Path("out_uefi/uefi_kernel_dtb").read_bytes()
+          dtb = Path("winuefi/Resources/sheng.dtb").read_bytes()
+          psize = 4096
+          def pad(b):
+              rem = len(b) % psize
+              return b + (b"\x00" * (psize - rem) if rem else b"")
+          h = hashlib.sha1()
+          h.update(k); h.update(struct.pack("<I", len(k)))
+          h.update(b""); h.update(struct.pack("<I", 0))
+          h.update(b""); h.update(struct.pack("<I", 0))
+          h.update(dtb); h.update(struct.pack("<I", len(dtb)))
+          id_bytes = h.digest() + b"\x00" * 12
+          hdr = bytearray(psize)
+          struct.pack_into("<8sIIIIIIIIII", hdr, 0,
+              b"ANDROID!", len(k), 0x00008000, 0, 0x02000000, 0, 0x00F00000, 0x00000100, psize, 2, 0)
+          hdr[576:608] = id_bytes
+          struct.pack_into("<IIQ", hdr, 1628, 1660, len(dtb), 0x01F00000)
+          Path("out_uefi/WinUEFI-sheng.img").write_bytes(bytes(hdr) + pad(k) + pad(dtb))
+          print("Packaged header_version=2 WinUEFI-sheng.img cleanly!")
+          PY
           rm -f out_uefi/uefi.fd.gz out_uefi/uefi_kernel_dtb
           ls -lh out_uefi/
 
