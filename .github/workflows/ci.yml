@@ -107,7 +107,18 @@ jobs:
                   "  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
               )
               dsc.write_text(dtxt)
-          # 5. Install authentic sheng.dtb (with splash_region) for ABL handoff
+          # 5. Map SM8550 UFSHCI MMIO (0x01D80000, 256 KiB) in MemoryMapLib.c so UfsPassThruDxe never MMU-faults!
+          mml = pkg / "Library/MemoryMapLib/MemoryMapLib.c"
+          mtxt = mml.read_text()
+          if "0x01D80000" not in mtxt:
+              mtxt = mtxt.replace(
+                  '{"CRYPTO0 CRYPTO",',
+                  '{"UFS_MEM_UFS", 0x01D80000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"CRYPTO0 CRYPTO",',
+                  1,
+              )
+              mml.write_text(mtxt)
+
+          # 6. Install authentic sheng.dtb (with splash_region) for ABL handoff
           dtb_dst = Path("uefi-src/Resources/DTBs")
           dtb_dst.mkdir(parents=True, exist_ok=True)
           shutil.copy2("winuefi/Resources/sheng.dtb", dtb_dst / "sheng.dtb")
