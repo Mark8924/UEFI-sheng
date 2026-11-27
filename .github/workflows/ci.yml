@@ -163,9 +163,29 @@ jobs:
           htxt = htxt.replace("Flags = BIT0;", "Flags = 0;")
           htxt = htxt.replace(
               'DEBUG ((DEBUG_ERROR, "UfsExecScsiCmds() fails with Target Failure\\n"));',
-              'DEBUG ((DEBUG_ERROR, "UfsExecScsiCmds() TargetFail LUN=%x CDB0=%x OCS=%x Resp=%x St=%x\\n", Lun, Packet->Cdb[0], TransReq->Trd->Ocs, Response->Response, Response->Status));',
+              'DEBUG ((DEBUG_ERROR, "UfsExecScsiCmds() TargetFail LUN=%x CDB0=%x OCS=%x Resp=%x St=%x\\n", Lun, ((UINT8 *)Packet->Cdb)[0], TransReq->Trd->Ocs, Response->Response, Response->Status));',
           )
           ufs_hci.write_text(htxt)
+
+          # 5a4. Mirror FrameBufferSerialPortLib output to 0xA7605000 (32 KiB Log Buffer) flushed to DRAM for 100% unattended capture
+          fb_ser = Path("uefi-src/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c")
+          if fb_ser.is_file():
+              ftxt = fb_ser.read_text().replace("\r\n", "\n")
+              mirror = (
+                  "  {\n"
+                  "    volatile UINT32 *LogHdr = (volatile UINT32 *)(UINTN)0xA7605000ULL;\n"
+                  "    UINT8 *LogRing = (UINT8 *)(UINTN)0xA7605010ULL;\n"
+                  "    if (LogHdr[0] != 0x474C4853U) { LogHdr[0] = 0x474C4853U; LogHdr[1] = 0; }\n"
+                  "    UINT32 Pos = LogHdr[1];\n"
+                  "    for (UINTN k = 0; k < NumberOfBytes; k++) { LogRing[Pos % 0x7FF0U] = Buffer[k]; Pos++; }\n"
+                  "    LogHdr[1] = Pos;\n"
+                  "    WriteBackDataCacheRange ((VOID *)(UINTN)0xA7605000ULL, 0x8000U);\n"
+                  "  }\n\n"
+                  "  // Write Debug Message to Frame Buffer"
+              )
+              if "0x474C4853U" not in ftxt:
+                  assert "  // Write Debug Message to Frame Buffer" in ftxt, "FrameBufferSerialPortLib hook missing!"
+                  fb_ser.write_text(ftxt.replace("  // Write Debug Message to Frame Buffer", mirror, 1))
 
           # 5b. Auto-boot Windows (\EFI\Microsoft\Boot\bootmgfw.efi or \EFI\Boot\bootaa64.efi) from ANY mounted FAT32 volume
           # (including Android 'super' or 'rescue' partitions whose GPT TypeGUID is not standard ESP).
