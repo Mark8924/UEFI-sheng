@@ -94,7 +94,11 @@ jobs:
                   "  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
               )
               dsc.write_text(dtxt)
-          print("Patched uefi-sheng cleanly for Windows 11 ARM64")
+          # 5. Install authentic sheng.dtb (with splash_region) for ABL handoff
+          dtb_dst = Path("uefi-src/Resources/DTBs")
+          dtb_dst.mkdir(parents=True, exist_ok=True)
+          shutil.copy2("winuefi/Resources/sheng.dtb", dtb_dst / "sheng.dtb")
+          print("Patched uefi-sheng cleanly for Windows 11 ARM64 + sheng.dtb")
           PY
 
       - name: Build Mu-Silicium sheng UEFI (DEBUG, with early boot guard & FB console)
