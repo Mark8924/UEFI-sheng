@@ -93,9 +93,10 @@ jobs:
               )
               fdf.write_text(txt)
 
-          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + Open-Source UFS stack + SHENG_BOOT_GUARD=1 are built in sheng.dsc
+          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + Open-Source UFS stack + SHENG_BOOT_GUARD=1 + PcdPlatformType="WP" are built in sheng.dsc
           dsc = pkg / "sheng.dsc"
           dtxt = dsc.read_text().replace("DEFINE SHENG_BOOT_GUARD         = 0", "DEFINE SHENG_BOOT_GUARD         = 1")
+          dtxt = dtxt.replace('gQcomPkgTokenSpaceGuid.PcdPlatformType|"LA"', 'gQcomPkgTokenSpaceGuid.PcdPlatformType|"WP"')
           if "ShengUfsHcDxe.inf" not in dtxt:
               dtxt += (
                   "\n[LibraryClasses.common]\n"
@@ -109,7 +110,7 @@ jobs:
                   "  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
               )
               dsc.write_text(dtxt)
-          # 5. Map SM8550 UFSHCI MMIO (0x01D80000, 256 KiB) in MemoryMapLib.c so UfsPassThruDxe never MMU-faults!
+          # 5. Map SM8550 UFSHCI MMIO (0x01D80000, 256 KiB) and carve out RSRV3 (0xEEB00000..0xF3600000) + cap unvalidated 5th GiB in MemoryMapLib.c!
           mml = pkg / "Library/MemoryMapLib/MemoryMapLib.c"
           mtxt = mml.read_text()
           if "0x01D80000" not in mtxt:
@@ -118,7 +119,19 @@ jobs:
                   '{"UFS_MEM_UFS", 0x01D80000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"CRYPTO0 CRYPTO",',
                   1,
               )
-              mml.write_text(mtxt)
+          # Carve out SM8550 TZ/FW RSRV3 (0xEEB00000, 0x04B00000) so Windows ntoskrnl.exe never faults zeroing Conv RAM!
+          mtxt = mtxt.replace(
+              '{"DRAM gap 0xE671D000", 0xE671D000, 0x190E3000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
+              '{"DRAM gap 0xE671D000", 0xE671D000, 0x083E3000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},\n'
+              '  {"RSRV3", 0xEEB00000, 0x04B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},\n'
+              '  {"DRAM gap 0xF3600000", 0xF3600000, 0x0C200000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
+          )
+          # Cap DRAM bank 1 high to the hardware-validated 4 GiB (0x100000000) instead of unvalidated 5 GiB (0x140000000)
+          mtxt = mtxt.replace(
+              '{"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
+              '{"DRAM bank 1 high", 0x8C0000000, 0x100000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
+          )
+          mml.write_text(mtxt)
 
           # 5a. Preserve UFS SMMU stream ID 0x0060 (iommus = <0x39 0x60 0x00>) in ShengPlatformSecLib so ArmSmmuDetach
           # does NOT set UFS SID 0x0060 to FAULT mode (which causes instant SMMU/TZ reset on first UTRLDBR DMA!).
