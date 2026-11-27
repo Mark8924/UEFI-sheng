@@ -97,12 +97,12 @@ jobs:
           print("Patched uefi-sheng cleanly for Windows 11 ARM64")
           PY
 
-      - name: Build Mu-Silicium sheng UEFI (RELEASE)
+      - name: Build Mu-Silicium sheng UEFI (DEBUG, with early boot guard & FB console)
         run: |
           cd uefi-src
           pip3 install --break-system-packages -r pip-requirements.txt
           export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
-          python3 ./build_uefi.py -d sheng -r RELEASE
+          python3 ./build_uefi.py -d sheng -r DEBUG
 
       - name: Package header_version=2 Android Boot Image (WinUEFI-sheng.img)
         run: |
