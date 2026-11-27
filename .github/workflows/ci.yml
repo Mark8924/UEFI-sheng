@@ -236,6 +236,45 @@ jobs:
               assert old_ho in btxt, "Failed to locate HandOffWatchdog in ShengBootGuardDxe.c!"
               bg_c.write_text(btxt.replace(old_ho, new_ho, 1))
 
+          # 5a6. Fix KernelErrataPatcherLib MemoryAttribute for Germanium (TransferToKernelOffset=0x80 < ShellCodeSize=0x440,
+          # so NewTransferToKernelAddr lands in the PE header page mWinloadBase-0x1000 which is RO+XP!).
+          # Clear RO|XP across [mWinloadBase - 0x1000, WinloadLength + 0x1000], bump MAX_LOADER_RANGES=256, and log with DEBUG_ERROR.
+          kep_dir = Path("uefi-src/Silicon/Silicium/SiliciumPkg/Library/KernelErrataPatcherLib")
+          ma_c = kep_dir / "MemoryAttribute.c"
+          if ma_c.is_file():
+              mtxt = ma_c.read_text().replace("\r\n", "\n")
+              old_ma = (
+                  "  UINTN WinloadLength = ALIGN_VALUE ((mWinloadEnd - mWinloadBase), EFI_PAGE_SIZE);\n\n"
+                  "  // Set / Clear Read-Only Memory Attribute\n"
+                  "  return Enable ? mMemoryAttributeProtocol->SetMemoryAttributes   (mMemoryAttributeProtocol, mWinloadBase, WinloadLength, EFI_MEMORY_RO)\n"
+                  "                : mMemoryAttributeProtocol->ClearMemoryAttributes (mMemoryAttributeProtocol, mWinloadBase, WinloadLength, EFI_MEMORY_RO);"
+              )
+              new_ma = (
+                  "  EFI_PHYSICAL_ADDRESS PatchBase = (mWinloadBase >= EFI_PAGE_SIZE) ? (mWinloadBase - EFI_PAGE_SIZE) : mWinloadBase;\n"
+                  "  UINTN WinloadLength = ALIGN_VALUE ((mWinloadEnd - PatchBase), EFI_PAGE_SIZE);\n\n"
+                  "  // Clear RO|XP when unprotecting (so PE header page at mWinloadBase-0x1000 is writable & executable for Germanium shellcode!)\n"
+                  "  return Enable ? mMemoryAttributeProtocol->SetMemoryAttributes   (mMemoryAttributeProtocol, PatchBase, WinloadLength, EFI_MEMORY_RO)\n"
+                  "                : mMemoryAttributeProtocol->ClearMemoryAttributes (mMemoryAttributeProtocol, PatchBase, WinloadLength, EFI_MEMORY_RO | EFI_MEMORY_XP);"
+              )
+              assert old_ma in mtxt, "Failed to locate SetWinloadProtection in MemoryAttribute.c!"
+              ma_c.write_text(mtxt.replace(old_ma, new_ma, 1))
+          kh = kep_dir / "KernelErrataPatcherLib.h"
+          if kh.is_file():
+              kh.write_text(kh.read_text().replace("#define MAX_LOADER_RANGES 64", "#define MAX_LOADER_RANGES 256"))
+          for kname in ("KernelErrataPatcherLib.c", "Winload.c"):
+              kp = kep_dir / kname
+              if kp.is_file():
+                  kp.write_text(kp.read_text().replace("EFI_D_WARN", "DEBUG_ERROR"))
+          kc = kep_dir / "KernelErrataPatcherLib.c"
+          if kc.is_file():
+              ktxt = kc.read_text().replace("\r\n", "\n")
+              ktxt = ktxt.replace(
+                  "  // Verify Winload Memory Range\n  if (mWinloadBase == 0 || mWinloadEnd == 0) {",
+                  '  DEBUG ((DEBUG_ERROR, "[KEP] EBS Hook: mWinloadBase=0x%p mWinloadEnd=0x%p\\n", mWinloadBase, mWinloadEnd));\n  if (mWinloadBase == 0 || mWinloadEnd == 0) {',
+                  1,
+              )
+              kc.write_text(ktxt)
+
           # 5b. Auto-boot Windows (\EFI\Microsoft\Boot\bootmgfw.efi or \EFI\Boot\bootaa64.efi) from ANY mounted FAT32 volume
           # (including Android 'super' or 'rescue' partitions whose GPT TypeGUID is not standard ESP).
           pbm_dir = Path("uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib")
