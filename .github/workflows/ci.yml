@@ -63,30 +63,35 @@ jobs:
                       out.append(l)
                   p.write_text("\n".join(out) + "\n")
 
-          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables into sheng.fdf
+          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables (FILE FREEFORM RAW .aml) into sheng.fdf
           fdf = pkg / "sheng.fdf"
           txt = fdf.read_text()
-          if "shengPkg/AcpiTables/AcpiTables.inf" not in txt:
+          if "7E374E25-8E01-4FEE-87F2-390C23C606CD" not in txt:
+              aml_sections = "\n".join(
+                  f"    SECTION RAW = shengPkg/AcpiTables/{name}"
+                  for name in sorted(p.name for p in acpi_dst.glob("*.aml"))
+              )
               txt = txt.replace(
                   "  # SmBios",
                   "  # ACPI Tables (Kailua + Sheng Windows SSDT)\n"
                   "  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
                   "  INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
-                  "  INF RuleOverride = ACPITABLE shengPkg/AcpiTables/AcpiTables.inf\n\n"
+                  "  FILE FREEFORM = 7E374E25-8E01-4FEE-87F2-390C23C606CD {\n"
+                  f"{aml_sections}\n"
+                  "  }\n\n"
                   "  # SmBios",
                   1,
               )
               fdf.write_text(txt)
 
-          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + AcpiTables.inf are built in sheng.dsc
+          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe are built in sheng.dsc
           dsc = pkg / "sheng.dsc"
           dtxt = dsc.read_text()
-          if "shengPkg/AcpiTables/AcpiTables.inf" not in dtxt:
+          if "AcpiPlatformDxe.inf" not in dtxt:
               dtxt += (
                   "\n[Components.common]\n"
                   "  MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
                   "  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
-                  "  shengPkg/AcpiTables/AcpiTables.inf\n"
               )
               dsc.write_text(dtxt)
           print("Patched uefi-sheng cleanly for Windows 11 ARM64")
