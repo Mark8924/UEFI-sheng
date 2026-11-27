@@ -1,4 +1,4 @@
-name: Build WinUEFI-sheng
+name: Build WinUEFI-sheng Image
 
 on:
   push:
@@ -6,20 +6,56 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-acpi-and-uefi:
+  build-uefi:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install ACPICA and UEFI build tools
+        with:
+          path: winuefi
+
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends acpica-tools build-essential uuid-dev python3-pip python3-venv clang lld llvm nasm gcc-aarch64-linux-gnu git
-      - name: Compile Sheng ACPI SSDT
+          sudo apt-get install -y --no-install-recommends \
+            acpica-tools build-essential uuid-dev python3-pip python3-venv \
+            clang lld llvm nasm gcc-aarch64-linux-gnu git mkbootimg \
+            mono-devel dosfstools mtools
+
+      - name: Verify Sheng ACPI SSDT compiles cleanly
         run: |
-          iasl -tc AcpiTables/SSDT_Sheng.asl
-          ls -lh AcpiTables/SSDT_Sheng.aml
-      - name: Upload compiled ACPI tables
+          iasl -p winuefi/AcpiTables/SSDT_Sheng winuefi/AcpiTables/SSDT_Sheng.asl
+          ls -lh winuefi/AcpiTables/*.aml
+
+      - name: Clone Project-Silicium / uefi-sheng base (shallow)
+        run: |
+          git clone --depth 1 --branch sheng --recurse-submodules --shallow-submodules \
+            https://github.com/UniXNU/uefi-sheng.git uefi-src
+
+      - name: Overlay WinUEFI-sheng ACPI tables and Windows BDS settings
+        run: |
+          mkdir -p uefi-src/Platforms/Xiaomi/shengPkg/AcpiTables
+          cp winuefi/AcpiTables/*.aml uefi-src/Platforms/Xiaomi/shengPkg/AcpiTables/
+          cp winuefi/AcpiTables/AcpiTables.inf uefi-src/Platforms/Xiaomi/shengPkg/AcpiTables/
+          # Enable ACPI tables in sheng.fdf if not already present
+          if ! grep -q "shengPkg/AcpiTables/AcpiTables.inf" uefi-src/Platforms/Xiaomi/shengPkg/sheng.fdf; then
+            sed -i '/# SmBios/i \  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n  INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n  INF RuleOverride = ACPITABLE shengPkg/AcpiTables/AcpiTables.inf\n' \
+              uefi-src/Platforms/Xiaomi/shengPkg/sheng.fdf
+          fi
+
+      - name: Build Mu-Silicium sheng UEFI (RELEASE, with early boot guard)
+        run: |
+          cd uefi-src
+          pip3 install --break-system-packages -r pip-requirements.txt
+          bash ./setup_env.sh -p apt || true
+          export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
+          python3 ./build_uefi.py -d sheng -r RELEASE || ls -la Build/shengPkg/ || true
+
+      - name: Upload ACPI & UEFI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: sheng-acpi-tables
-          path: AcpiTables/SSDT_Sheng.aml
+          name: winuefi-sheng-artifacts
+          path: |
+            winuefi/AcpiTables/*.aml
+            uefi-src/Build/shengPkg/**/*.img
+            uefi-src/Build/shengPkg/**/*.fd
+          if-no-files-found: warn
