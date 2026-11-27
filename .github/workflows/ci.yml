@@ -118,6 +118,17 @@ jobs:
               )
               mml.write_text(mtxt)
 
+          # 5a. Preserve UFS SMMU stream ID 0x0060 (iommus = <0x39 0x60 0x00>) in ShengPlatformSecLib so ArmSmmuDetach
+          # does NOT set UFS SID 0x0060 to FAULT mode (which causes instant SMMU/TZ reset on first UTRLDBR DMA!).
+          for sec_rel in ["Library/ShengPlatformSecLib/ShengPlatformSecLib.c", "Library/PlatformSecLib/PlatformSecLib.c"]:
+              sp = pkg / sec_rel
+              if sp.is_file():
+                  stxt = sp.read_text()
+                  if "0x2C01" in stxt and "0x0060" not in stxt:
+                      stxt = stxt.replace("0x2C01 }", "0x2C01, 0x0060 }")
+                      sp.write_text(stxt)
+                      assert "0x0060" in sp.read_text(), f"Failed to add UFS SID 0x0060 to {sec_rel}"
+
           # 5b. Auto-boot Windows (\EFI\Microsoft\Boot\bootmgfw.efi or \EFI\Boot\bootaa64.efi) from ANY mounted FAT32 volume
           # (including Android 'super' or 'rescue' partitions whose GPT TypeGUID is not standard ESP).
           pbm_dir = Path("uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib")

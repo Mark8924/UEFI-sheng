@@ -25,8 +25,8 @@ STATIC VOID
 ShengTryBootFromAllFs (VOID)
 {
   EFI_STATUS  Status;
-  UINTN       AllCount = 0;
-  EFI_HANDLE  *HandleBuf = NULL;
+  UINTN       UfsHandleCount = 0;
+  EFI_HANDLE  *UfsHandles = NULL;
   UINTN       HandleCount = 0;
   EFI_HANDLE  *Handles = NULL;
   CONST CHAR16 *Paths[] = {
@@ -34,12 +34,13 @@ ShengTryBootFromAllFs (VOID)
     L"\\EFI\\Boot\\bootaa64.efi"
   };
 
-  DEBUG ((DEBUG_ERROR, "[WIN] 1. Connecting all controllers (UFS->SCSI->BLK->FAT)...\n"));
-  if (!EFI_ERROR (gBS->LocateHandleBuffer (AllHandles, NULL, NULL, &AllCount, &HandleBuf))) {
-    for (UINTN I = 0; I < AllCount; I++) {
-      gBS->ConnectController (HandleBuf[I], NULL, NULL, TRUE);
+  DEBUG ((DEBUG_ERROR, "[WIN] 1. Connecting UFS controller handle only (SID 0x60 preserved)...\n"));
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiUfsHostControllerProtocolGuid, NULL, &UfsHandleCount, &UfsHandles))) {
+    for (UINTN I = 0; I < UfsHandleCount; I++) {
+      Status = gBS->ConnectController (UfsHandles[I], NULL, NULL, TRUE);
+      DEBUG ((DEBUG_ERROR, "[WIN] 1b. ConnectController(UFS[%u]) -> %r\n", (UINT32)I, Status));
     }
-    FreePool (HandleBuf);
+    FreePool (UfsHandles);
   }
 
   UINTN UfsCount  = ShengCountProtocol (&gEdkiiUfsHostControllerProtocolGuid);
