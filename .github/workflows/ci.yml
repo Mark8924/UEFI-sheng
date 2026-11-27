@@ -1,0 +1,25 @@
+name: Build WinUEFI-sheng
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-acpi-and-uefi:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ACPICA and UEFI build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acpica-tools build-essential uuid-dev python3-pip python3-venv clang lld llvm nasm gcc-aarch64-linux-gnu git
+      - name: Compile Sheng ACPI SSDT
+        run: |
+          iasl -tc AcpiTables/SSDT_Sheng.asl
+          ls -lh AcpiTables/SSDT_Sheng.aml
+      - name: Upload compiled ACPI tables
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-acpi-tables
+          path: AcpiTables/SSDT_Sheng.aml
