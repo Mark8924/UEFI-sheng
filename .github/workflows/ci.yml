@@ -49,11 +49,18 @@ jobs:
           lines = [l for l in db.read_text().splitlines() if "UNIXNU_ROOT" not in l]
           db.write_text("\n".join(lines) + "\n")
 
-          # 2. Strip UniXNUPkg & DarwinBootPkg references from sheng.dsc, sheng.fdf, Include/DXE.inc, Include/APRIORI.inc
-          for rel in ["sheng.dsc", "sheng.fdf", "Include/DXE.inc", "Include/APRIORI.inc"]:
+          # 2. Strip UniXNUPkg & DarwinBootPkg references, and fix Binaries/sheng refs when SHENG_VENDOR_HW=0
+          for rel in ["sheng.dsc", "sheng.fdf", "Include/DXE.inc", "Include/APRIORI.inc", "Include/RAW.inc"]:
               p = pkg / rel
               if p.is_file():
-                  out = [l for l in p.read_text().splitlines() if "UniXNUPkg" not in l and "DarwinBootPkg" not in l]
+                  out = []
+                  for l in p.read_text().splitlines():
+                      if "UniXNUPkg" in l or "DarwinBootPkg" in l:
+                          continue
+                      l = l.replace("Binaries/sheng/MdeModulePkg/", "MdeModulePkg/")
+                      if rel in ("Include/APRIORI.inc", "Include/RAW.inc") and "Binaries/sheng/" in l:
+                          continue
+                      out.append(l)
                   p.write_text("\n".join(out) + "\n")
 
           # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables into sheng.fdf
