@@ -39,7 +39,7 @@ static SHENG_UFS_DEVICE_PATH mUfsDevicePath = {
   {
     END_DEVICE_PATH_TYPE,
     END_ENTIRE_DEVICE_PATH_SUBTYPE,
-    { END_DEVICE_PATH_LENGTH, 0 }
+    { (UINT8)(sizeof (EFI_DEVICE_PATH_PROTOCOL)), 0 }
   }
 };
 
