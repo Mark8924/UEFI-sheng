@@ -130,6 +130,16 @@ jobs:
               '{"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
               '{"DRAM bank 1 high", 0x8C0000000, 0x100000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
           )
+          # Unlock full 8 GiB RAM dynamically from live ABL FDT in ShengPrepareMemoryMap (make ShengInitrd optional when ramdisk_size=0!)
+          old_initrd_chk = '      FreeCount == 0 || !ShengInitrd (Fdt, &Inputs[0])) { return; }'
+          new_initrd_chk = '      FreeCount == 0) { return; }\n  Inputs[0] = (SHENG_RAM_RANGE){0, 0};\n  BOOLEAN HasInitrd = ShengInitrd (Fdt, &Inputs[0]);'
+          if old_initrd_chk in mtxt:
+              mtxt = mtxt.replace(old_initrd_chk, new_initrd_chk, 1)
+              mtxt = mtxt.replace(
+                  '  for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {\n',
+                  '  for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {\n    if (I == 0 && !HasInitrd) { continue; }\n',
+                  1,
+              )
           mml.write_text(mtxt)
 
           # 5a. Preserve UFS SMMU stream ID 0x0060 (iommus = <0x39 0x60 0x00>) in ShengPlatformSecLib so ArmSmmuDetach
