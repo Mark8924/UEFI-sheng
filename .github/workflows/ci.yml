@@ -69,8 +69,8 @@ jobs:
           fdf = pkg / "sheng.fdf"
           txt = fdf.read_text()
           if "7E374E25-8E01-4FEE-87F2-390C23C606CD" not in txt:
-              # Only install safe core ACPI tables (exclude MCFG/CSRT/DBG2/SPCR/IORT which probe unclocked PCIe/UART/HAL-ext MMIO when SHENG_VENDOR_HW=0!)
-              safe_aml = {"APIC.aml", "FACP.aml", "FACS.aml", "GTDT.aml", "PPTT.aml", "DSDT_MTP.aml", "SSDT_Sheng.aml"}
+              # Only install safe core ACPI tables matching dm1qPkg (exclude FACS/MCFG/CSRT/DBG2/SPCR/IORT)
+              safe_aml = {"APIC.aml", "FACP.aml", "GTDT.aml", "PPTT.aml", "DSDT_MTP.aml", "SSDT_Sheng.aml"}
               aml_sections = "\n".join(
                   f"    SECTION RAW = shengPkg/AcpiTables/{name}"
                   for name in sorted(p.name for p in acpi_dst.glob("*.aml") if p.name in safe_aml)
@@ -245,7 +245,7 @@ jobs:
           if "MdeModulePkg/MdeModulePkg.dec" not in itxt:
               itxt = itxt.replace("[Packages]\n", "[Packages]\n  MdeModulePkg/MdeModulePkg.dec\n", 1)
           if "DevicePathLib" not in itxt:
-              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n  PrintLib\n", 1)
+              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n  PrintLib\n  UefiLib\n", 1)
           if "gEfiSimpleFileSystemProtocolGuid" not in itxt:
               itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n"
           pbm_inf.write_text(itxt)

@@ -1,6 +1,7 @@
 #include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
+#include <Library/UefiLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/ScsiPassThruExt.h>
@@ -75,7 +76,8 @@ ShengTryBootFromAllFs (VOID)
         Root->Close (Root);
         EFI_DEVICE_PATH_PROTOCOL *DevPath = FileDevicePath (Handles[I], Paths[P]);
         EFI_HANDLE ImageHandle = NULL;
-        DEBUG ((DEBUG_ERROR, "[WIN] 3. Found %s on FS[%u], calling LoadImage...\n", Paths[P], (UINT32)I));
+        DEBUG ((DEBUG_ERROR, "[WIN] 3. Found %s on FS[%u], signaling ReadyToBoot (KEP) & LoadImage...\n", Paths[P], (UINT32)I));
+        EfiSignalEventReadyToBoot ();
         Status = gBS->LoadImage (TRUE, gImageHandle, DevPath, NULL, 0, &ImageHandle);
         DEBUG ((DEBUG_ERROR, "[WIN] 4. LoadImage -> %r\n", Status));
         if (!EFI_ERROR (Status)) {
