@@ -200,6 +200,28 @@ jobs:
                   assert "  // Write Debug Message to Frame Buffer" in ftxt, "FrameBufferSerialPortLib hook missing!"
                   fb_ser.write_text(ftxt.replace("  // Write Debug Message to Frame Buffer", mirror, 1))
 
+          # 5a5. Disable hardware WDT on ExitBootServices() in ShengBootGuardDxe so Windows ntoskrnl.exe
+          # is NOT assassinated 30s after the Windows 11 boot logo! (SDAM reboot-reason stays 'bootloader'.)
+          bg_c = pkg / "Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c"
+          if bg_c.is_file():
+              btxt = bg_c.read_text().replace("\r\n", "\n")
+              old_ho = (
+                  "HandOffWatchdog (EFI_EVENT Event, VOID *Context)\n"
+                  "{\n"
+                  "  gBS->SetTimer (PingEvent, TimerCancel, 0);\n"
+                  "  ShengWatchdogCall (BR_WDT_PING, 0, 0);\n"
+                  "}"
+              )
+              new_ho = (
+                  "HandOffWatchdog (EFI_EVENT Event, VOID *Context)\n"
+                  "{\n"
+                  "  gBS->SetTimer (PingEvent, TimerCancel, 0);\n"
+                  "  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);\n"
+                  "}"
+              )
+              assert old_ho in btxt, "Failed to locate HandOffWatchdog in ShengBootGuardDxe.c!"
+              bg_c.write_text(btxt.replace(old_ho, new_ho, 1))
+
           # 5b. Auto-boot Windows (\EFI\Microsoft\Boot\bootmgfw.efi or \EFI\Boot\bootaa64.efi) from ANY mounted FAT32 volume
           # (including Android 'super' or 'rescue' partitions whose GPT TypeGUID is not standard ESP).
           pbm_dir = Path("uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib")
