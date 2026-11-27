@@ -148,7 +148,20 @@ jobs:
               "      goto Error;\n"
               "    }\n"
               "  } else {\n"
-              '    DEBUG ((DEBUG_ERROR, "UfsPassThru: SkipLinkStartup set, skipping redundant fDeviceInit\\n"));\n'
+              "    /* ABL leaves UFS 4.0 in UFS-Sleep/PowerDown on ExitBootServices; wake to UFS-Active via SSU to WLUN 0xD0! */\n"
+              "    EFI_EXT_SCSI_PASS_THRU_SCSI_REQUEST_PACKET SsuPkt;\n"
+              "    UINT8 SsuCdb[6] = { 0x1B, 0x00, 0x00, 0x00, 0x10, 0x00 };\n"
+              "    UINT8 SsuSense[32];\n"
+              "    ZeroMem (&SsuPkt, sizeof (SsuPkt));\n"
+              "    ZeroMem (SsuSense, sizeof (SsuSense));\n"
+              "    SsuPkt.Timeout         = UFS_TIMEOUT;\n"
+              "    SsuPkt.Cdb             = SsuCdb;\n"
+              "    SsuPkt.CdbLength       = sizeof (SsuCdb);\n"
+              "    SsuPkt.DataDirection   = EFI_EXT_SCSI_DATA_DIRECTION_READ;\n"
+              "    SsuPkt.SenseData       = SsuSense;\n"
+              "    SsuPkt.SenseDataLength = sizeof (SsuSense);\n"
+              "    Status = UfsExecScsiCmds (Private, UFS_WLUN_UFS_DEV, &SsuPkt, NULL);\n"
+              '    DEBUG ((DEBUG_ERROR, "UfsPassThru: SSU(Active, 0xD0) -> %r TargetSt=%x SK=%x ASC=%x\\n", Status, SsuPkt.TargetStatus, SsuSense[2], SsuSense[12]));\n'
               "  }"
           )
           assert old_init in utxt, "Failed to locate UfsFinishDeviceInitialization call in UfsPassThru.c!"
