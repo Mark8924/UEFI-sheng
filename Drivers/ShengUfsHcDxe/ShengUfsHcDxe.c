@@ -16,6 +16,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/UfsHostController.h>
+#include <Protocol/UfsHostControllerPlatform.h>
 
 #define SM8550_UFS_HCI_MMIO_BASE  0x01D84000ULL
 #define SM8550_UFS_HCI_MMIO_SIZE  0x00004000ULL
@@ -272,6 +273,15 @@ STATIC EDKII_UFS_HOST_CONTROLLER_PROTOCOL mShengUfsHc = {
   ShengUfsMmioWrite
 };
 
+STATIC EDKII_UFS_HC_PLATFORM_PROTOCOL mShengUfsPlatform = {
+  EDKII_UFS_HC_PLATFORM_PROTOCOL_VERSION,
+  NULL,
+  NULL,
+  EdkiiUfsCardRefClkFreqObsolete,
+  TRUE,  /* SkipHceReenable: preserve ABL live UFSHCI + QMP PHY state */
+  TRUE   /* SkipLinkStartup: preserve ABL live UniPro gear link */
+};
+
 EFI_STATUS
 EFIAPI
 ShengUfsHcDxeEntry (
@@ -280,7 +290,23 @@ ShengUfsHcDxeEntry (
   )
 {
   EFI_HANDLE  Handle = NULL;
+  EFI_HANDLE  PlatHandle = NULL;
   EFI_STATUS  Status;
+  UINT32      Cap, Ver, Hcs, Hce;
+
+  Cap = MmioRead32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x00));
+  Ver = MmioRead32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x08));
+  Hcs = MmioRead32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x30));
+  Hce = MmioRead32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x34));
+  DEBUG ((DEBUG_ERROR, "ShengUfsHcDxe: CAP=%08x VER=%08x HCS=%08x HCE=%08x\n", Cap, Ver, Hcs, Hce));
+
+  Status = gBS->InstallProtocolInterface (
+                  &PlatHandle,
+                  &gEdkiiUfsHcPlatformProtocolGuid,
+                  EFI_NATIVE_INTERFACE,
+                  &mShengUfsPlatform
+                  );
+  DEBUG ((DEBUG_ERROR, "ShengUfsHcDxe: Install UfsHcPlatform(SkipHce+SkipLink) -> %r\n", Status));
 
   Status = gBS->InstallMultipleProtocolInterfaces (
                   &Handle,
@@ -290,6 +316,6 @@ ShengUfsHcDxeEntry (
                   &mShengUfsHc,
                   NULL
                   );
-  DEBUG ((DEBUG_INFO, "ShengUfsHcDxe: Installed UFSHCI @ 0x%lx -> %r\n", SM8550_UFS_HCI_MMIO_BASE, Status));
+  DEBUG ((DEBUG_ERROR, "ShengUfsHcDxe: Installed UFSHCI @ 0x%lx -> %r\n", SM8550_UFS_HCI_MMIO_BASE, Status));
   return Status;
 }

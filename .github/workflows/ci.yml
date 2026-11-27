@@ -118,11 +118,93 @@ jobs:
               )
               mml.write_text(mtxt)
 
+          # 5b. Auto-boot Windows (\EFI\Microsoft\Boot\bootmgfw.efi or \EFI\Boot\bootaa64.efi) from ANY mounted FAT32 volume
+          # (including Android 'super' or 'rescue' partitions whose GPT TypeGUID is not standard ESP).
+          pbm_dir = Path("uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib")
+          pbm_inf = pbm_dir / "PlatformBootManagerLib.inf"
+          pbm_c   = pbm_dir / "PlatformBootManager.c"
+          itxt = pbm_inf.read_text()
+          if "DevicePathLib" not in itxt:
+              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n", 1)
+          if "gEfiSimpleFileSystemProtocolGuid" not in itxt:
+              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n"
+          pbm_inf.write_text(itxt)
+          ctxt = pbm_c.read_text()
+          if "ShengTryBootFromAllFs" not in ctxt:
+              helper = r'''
+#include <Library/DevicePathLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Protocol/SimpleFileSystem.h>
+
+STATIC VOID
+ShengTryBootFromAllFs (VOID)
+{
+  EFI_STATUS                        Status;
+  UINTN                             HandleCount = 0;
+  EFI_HANDLE                        *Handles = NULL;
+  CONST CHAR16                      *Paths[] = {
+    L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+    L"\\EFI\\Boot\\bootaa64.efi"
+  };
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles);
+  DEBUG ((DEBUG_ERROR, "WinUEFI-sheng: LocateHandleBuffer(SimpleFS) -> %r count=%u\n", Status, (UINT32)HandleCount));
+  if (EFI_ERROR (Status) || HandleCount == 0) {
+    return;
+  }
+
+  for (UINTN P = 0; P < ARRAY_SIZE (Paths); P++) {
+    for (UINTN I = 0; I < HandleCount; I++) {
+      EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+      EFI_FILE_PROTOCOL               *Root = NULL;
+      EFI_FILE_PROTOCOL               *File = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
+        continue;
+      }
+      if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
+        continue;
+      }
+      Status = Root->Open (Root, &File, (CHAR16 *)Paths[P], EFI_FILE_MODE_READ, 0);
+      if (!EFI_ERROR (Status)) {
+        File->Close (File);
+        Root->Close (Root);
+        EFI_DEVICE_PATH_PROTOCOL *DevPath = FileDevicePath (Handles[I], Paths[P]);
+        EFI_HANDLE ImageHandle = NULL;
+        DEBUG ((DEBUG_ERROR, "WinUEFI-sheng: Found %s on FS[%u], launching...\n", Paths[P], (UINT32)I));
+        Status = gBS->LoadImage (TRUE, gImageHandle, DevPath, NULL, 0, &ImageHandle);
+        DEBUG ((DEBUG_ERROR, "WinUEFI-sheng: LoadImage -> %r\n", Status));
+        if (!EFI_ERROR (Status)) {
+          Status = gBS->StartImage (ImageHandle, NULL, NULL);
+          DEBUG ((DEBUG_ERROR, "WinUEFI-sheng: StartImage returned -> %r\n", Status));
+        }
+        if (DevPath != NULL) {
+          FreePool (DevPath);
+        }
+      } else {
+        Root->Close (Root);
+      }
+    }
+  }
+  FreePool (Handles);
+}
+'''
+              ctxt = ctxt.replace(
+                  "VOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  return;\n}",
+                  helper + "\nVOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  ShengTryBootFromAllFs ();\n  return;\n}",
+              )
+              # Also handle CRLF just in case
+              ctxt = ctxt.replace(
+                  "VOID\r\nEFIAPI\r\nDeviceBootManagerUnableToBoot ()\r\n{\r\n  return;\r\n}",
+                  helper + "\nVOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  ShengTryBootFromAllFs ();\n  return;\n}",
+              )
+              pbm_c.write_text(ctxt)
+              assert "ShengTryBootFromAllFs" in pbm_c.read_text(), "Failed to patch PlatformBootManager.c!"
+
           # 6. Install authentic sheng.dtb (with splash_region) for ABL handoff
           dtb_dst = Path("uefi-src/Resources/DTBs")
           dtb_dst.mkdir(parents=True, exist_ok=True)
           shutil.copy2("winuefi/Resources/sheng.dtb", dtb_dst / "sheng.dtb")
-          print("Patched uefi-sheng cleanly for Windows 11 ARM64 + sheng.dtb")
+          print("Patched uefi-sheng cleanly for Windows 11 ARM64 + sheng.dtb + AutoBoot")
           PY
 
       - name: Build Mu-Silicium sheng UEFI (DEBUG, with early boot guard & FB console)
@@ -132,19 +214,20 @@ jobs:
           export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
           python3 ./build_uefi.py -d sheng -r DEBUG
 
-      - name: Package header_version=2 Android Boot Image (WinUEFI-sheng.img)
+      - name: Package BootShim + header_version=0 Android Boot Image (WinUEFI-sheng.img)
         run: |
           FD=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
           echo "Built FD=$FD"
+          make -C uefi-src/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x00300000
           mkdir -p out_uefi
           cp "$FD" out_uefi/SILICIUM_UEFI.fd
-          gzip -9 -c "$FD" > out_uefi/uefi.fd.gz
+          cp uefi-src/BootShim/BootShim.bin out_uefi/BootShim.bin
+          cat uefi-src/BootShim/BootShim.bin "$FD" | gzip -9 -c > out_uefi/uefi.fd.gz
           cat out_uefi/uefi.fd.gz winuefi/Resources/sheng.dtb > out_uefi/uefi_kernel_dtb
           python3 - << 'PY'
           import struct, hashlib
           from pathlib import Path
           k = Path("out_uefi/uefi_kernel_dtb").read_bytes()
-          dtb = Path("winuefi/Resources/sheng.dtb").read_bytes()
           psize = 4096
           def pad(b):
               rem = len(b) % psize
@@ -153,15 +236,13 @@ jobs:
           h.update(k); h.update(struct.pack("<I", len(k)))
           h.update(b""); h.update(struct.pack("<I", 0))
           h.update(b""); h.update(struct.pack("<I", 0))
-          h.update(dtb); h.update(struct.pack("<I", len(dtb)))
           id_bytes = h.digest() + b"\x00" * 12
           hdr = bytearray(psize)
           struct.pack_into("<8sIIIIIIIIII", hdr, 0,
-              b"ANDROID!", len(k), 0x00008000, 0, 0x02000000, 0, 0x00F00000, 0x00000100, psize, 2, 0)
+              b"ANDROID!", len(k), 0x00008000, 0, 0x02000000, 0, 0x00F00000, 0x00000100, psize, 0, 0)
           hdr[576:608] = id_bytes
-          struct.pack_into("<IIQ", hdr, 1628, 1660, len(dtb), 0x01F00000)
-          Path("out_uefi/WinUEFI-sheng.img").write_bytes(bytes(hdr) + pad(k) + pad(dtb))
-          print("Packaged header_version=2 WinUEFI-sheng.img cleanly!")
+          Path("out_uefi/WinUEFI-sheng.img").write_bytes(bytes(hdr) + pad(k))
+          print("Packaged header_version=0 BootShim+splash WinUEFI-sheng.img cleanly!")
           PY
           rm -f out_uefi/uefi.fd.gz out_uefi/uefi_kernel_dtb
           ls -lh out_uefi/
