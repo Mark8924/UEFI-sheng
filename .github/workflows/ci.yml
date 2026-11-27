@@ -95,6 +95,8 @@ jobs:
           dtxt = dsc.read_text()
           if "ShengUfsHcDxe.inf" not in dtxt:
               dtxt += (
+                  "\n[LibraryClasses.common]\n"
+                  "  UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf\n"
                   "\n[Components.common]\n"
                   "  shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
                   "  MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf\n"
