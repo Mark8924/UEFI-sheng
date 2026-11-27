@@ -1,9 +1,9 @@
 /*
  * SSDT_Sheng.asl - Xiaomi Pad 6S Pro (sheng / SM8550) Windows 11 ARM64
- * Interrupt-driven ACPI device enumeration SSDT (verified GIC_SPI GSIV = SPI + 32
- * from mainline sm8550.dtsi and sm8550-xiaomi-sheng.dts).
+ * Interrupt-driven ACPI device enumeration SSDT (verified directly against
+ * decompiled sheng.dtb / mainline sm8550.dtsi + sm8550-xiaomi-sheng.dts).
  */
-DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
+DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 {
     Scope (\_SB)
     {
@@ -27,7 +27,7 @@ DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
             })
         }
 
-        /* SM8550 EPSS CPU DVFS & TSENS Thermal Governor (interrupt-capable) */
+        /* SM8550 EPSS CPU DVFS (0x17D90000..0x17D93FFF) & TSENS0..2 TM (0x0C271000..0x0C273FFF) */
         Device (PERF)
         {
             Name (_HID, "SHNG0001")
@@ -35,12 +35,13 @@ DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
-                Memory32Fixed (ReadWrite, 0x18590000, 0x00004000) /* EPSS L3/Silver/Gold/Gold+ */
-                Memory32Fixed (ReadWrite, 0x0C263000, 0x00003000) /* TSENS0/TSENS1 TM */
+                Memory32Fixed (ReadWrite, 0x17D90000, 0x00004000) /* EPSS L3/Silver/Gold/Gold+ */
+                Memory32Fixed (ReadWrite, 0x0C271000, 0x00003000) /* TSENS0/1/2 TM */
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 538, 539, 540 }
             })
         }
 
-        /* Novatek NT36532E GENI SPI Touchscreen & Pen (Zero-Polling, IRQ GPIO 25 + QUP1 SPI) */
+        /* Novatek NT36532E GENI SPI Touchscreen & Pen (Zero-Polling, QUP1 SE4 0x00A90000, SPI 0x165 -> GSIV 389) */
         Device (TPL0)
         {
             Name (_HID, "NVTK3653")
@@ -48,12 +49,12 @@ DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
-                Memory32Fixed (ReadWrite, 0x00A80000, 0x00020000) /* QUP1 GENI SPI */
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 385 }
+                Memory32Fixed (ReadWrite, 0x00A90000, 0x00004000) /* QUP1 SE4 GENI SPI */
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 389 }
             })
         }
 
-        /* Nanosic WN8030 Magnetic POGO Keyboard & Touchpad (Zero-Polling, I2C9 GIC_SPI 583 -> GSIV 615) */
+        /* Nanosic WN8030 Magnetic POGO Keyboard & Touchpad (Zero-Polling, QUP2 SE1 0x00884000, SPI 0x247 -> GSIV 615) */
         Device (KBD0)
         {
             Name (_HID, "NANO8030")
@@ -61,7 +62,7 @@ DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
-                Memory32Fixed (ReadWrite, 0x00884000, 0x00004000) /* QUP2 I2C9 @0x4c */
+                Memory32Fixed (ReadWrite, 0x00884000, 0x00004000) /* QUP2 SE1 I2C9 @0x4c */
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 615 }
             })
         }
@@ -79,10 +80,11 @@ DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
             })
         }
 
-        /* SM8550 ADSP AudioReach + WCD9380 + 6x Cirrus CS35L43 */
+        /* SM8550 ADSP AudioReach + WCD9380 + 6x Cirrus CS35L43 (Sec MI2S, QUP2 SE0 + QUP1 SE5) */
         Device (AUD0)
         {
             Name (_HID, "SHNG0002")
+            Name (_CID, "S23A8550")
             Name (_UID, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
@@ -116,16 +118,12 @@ DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
             })
         }
 
-        /* Qualcomm DWC3 USB-C OTG + PS5169 DP Mux + FSA4480 */
-        Device (USB0)
+        /* Qualcomm USB-C Companion (PS5169 DP Mux @0x28 + FSA4480 @0x42; DWC3 0x0A600000 owned by DSDT_MTP.URS0) */
+        Device (USB1)
         {
             Name (_HID, "SHNG0006")
             Name (_UID, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
-            Name (_CRS, ResourceTemplate ()
-            {
-                Memory32Fixed (ReadWrite, 0x0A600000, 0x000FC100) /* USB0 DWC3 */
-            })
         }
     }
 }
