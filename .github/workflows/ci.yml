@@ -124,10 +124,12 @@ jobs:
           pbm_inf = pbm_dir / "PlatformBootManagerLib.inf"
           pbm_c   = pbm_dir / "PlatformBootManager.c"
           itxt = pbm_inf.read_text()
+          if "MdeModulePkg/MdeModulePkg.dec" not in itxt:
+              itxt = itxt.replace("[Packages]\n", "[Packages]\n  MdeModulePkg/MdeModulePkg.dec\n", 1)
           if "DevicePathLib" not in itxt:
-              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n", 1)
+              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n  PrintLib\n", 1)
           if "gEfiSimpleFileSystemProtocolGuid" not in itxt:
-              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n"
+              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n"
           pbm_inf.write_text(itxt)
           ctxt = pbm_c.read_text()
           if "ShengTryBootFromAllFs" not in ctxt:

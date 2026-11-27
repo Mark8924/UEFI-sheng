@@ -300,6 +300,15 @@ ShengUfsHcDxeEntry (
   Hce = MmioRead32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x34));
   DEBUG ((DEBUG_ERROR, "ShengUfsHcDxe: CAP=%08x VER=%08x HCS=%08x HCE=%08x\n", Cap, Ver, Hcs, Hce));
 
+  /* Stop ABL's old UTRL/UTMRL rings (0x60/0x80) and clear IS (0x20) while keeping HCE=1 and UniPro link alive,
+     so UfsPassThruDxe can safely reprogram UTRLBA/UTMRLBA without HCE=0 killing SM8550 QMP PHY! */
+  if ((Hce & 1U) != 0) {
+    MmioWrite32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x60), 0); /* UTRLRSR = 0 */
+    MmioWrite32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x80), 0); /* UTMRLRSR = 0 */
+    MmioWrite32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x20), MmioRead32 ((UINTN)(SM8550_UFS_HCI_MMIO_BASE + 0x20)));
+    MemoryFence ();
+  }
+
   Status = gBS->InstallProtocolInterface (
                   &PlatHandle,
                   &gEdkiiUfsHcPlatformProtocolGuid,
