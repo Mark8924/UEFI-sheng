@@ -44,7 +44,6 @@ DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
         Device (TPL0)
         {
             Name (_HID, "NVTK3653")
-            Name (_CID, "PNP0C50")
             Name (_UID, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
@@ -58,7 +57,6 @@ DefinitionBlock ("SSDT_Sheng.aml", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000002)
         Device (KBD0)
         {
             Name (_HID, "NANO8030")
-            Name (_CID, "PNP0C50")
             Name (_UID, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
