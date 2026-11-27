@@ -64,6 +64,7 @@ jobs:
                   p.write_text("\n".join(out) + "\n")
 
           # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables + Open-Source UFS Block I/O into sheng.fdf
+          shutil.copy2("winuefi/Include/BootResetCore.h", pkg / "Include/BootResetCore.h")
           shutil.copytree("winuefi/Drivers/ShengUfsHcDxe", pkg / "Drivers/ShengUfsHcDxe", dirs_exist_ok=True)
           fdf = pkg / "sheng.fdf"
           txt = fdf.read_text()
