@@ -148,7 +148,7 @@ jobs:
                   '{"UFS_MEM_UFS", 0x01D80000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"CRYPTO0 CRYPTO",',
                   1,
               )
-          if "0x00100000" not in mtxt:
+          if '"GCC"' not in mtxt:
               mtxt = mtxt.replace(
                   '{"IPC_ROUTER_TOP",',
                   '{"GCC", 0x00100000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"IPC_ROUTER_TOP",',
