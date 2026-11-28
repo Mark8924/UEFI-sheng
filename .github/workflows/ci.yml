@@ -63,26 +63,28 @@ jobs:
                       out.append(l)
                   p.write_text("\n".join(out) + "\n")
 
-          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables + Open-Source UFS Block I/O into sheng.fdf
+          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables + Open-Source UFS + PCIe0 ECAM into sheng.fdf
           shutil.copy2("winuefi/Include/BootResetCore.h", pkg / "Include/BootResetCore.h")
           shutil.copytree("winuefi/Drivers/ShengUfsHcDxe", pkg / "Drivers/ShengUfsHcDxe", dirs_exist_ok=True)
+          shutil.copytree("winuefi/Drivers/ShengPcie0Dxe", pkg / "Drivers/ShengPcie0Dxe", dirs_exist_ok=True)
           fdf = pkg / "sheng.fdf"
           txt = fdf.read_text()
           if "7E374E25-8E01-4FEE-87F2-390C23C606CD" not in txt:
-              # Only install safe core ACPI tables matching dm1qPkg (exclude FACS/MCFG/CSRT/DBG2/SPCR/IORT)
-              safe_aml = {"APIC.aml", "FACP.aml", "GTDT.aml", "PPTT.aml", "DSDT_MTP.aml", "SSDT_Sheng.aml"}
+              # Install core ACPI tables + Sheng PCIe0 ECAM (MCFG_Sheng) + ITS-only IORT (IORT_Sheng)
+              safe_aml = {"APIC.aml", "FACP.aml", "GTDT.aml", "PPTT.aml", "DSDT_MTP.aml", "SSDT_Sheng.aml", "MCFG_Sheng.aml", "IORT_Sheng.aml"}
               aml_sections = "\n".join(
                   f"    SECTION RAW = shengPkg/AcpiTables/{name}"
                   for name in sorted(p.name for p in acpi_dst.glob("*.aml") if p.name in safe_aml)
               )
               txt = txt.replace(
                   "  # SmBios",
-                  "  # Open-Source SM8550 UFS Block I/O (zero vendor ClockDxe black-screen risk)\n"
+                  "  # Open-Source SM8550 UFS Block I/O + PCIe0 ECAM Bring-up for WCN7850\n"
                   "  INF shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                  "  INF shengPkg/Drivers/ShengPcie0Dxe/ShengPcie0Dxe.inf\n"
                   "  INF MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf\n"
                   "  INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf\n"
                   "  INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf\n\n"
-                  "  # ACPI Tables (Kailua + Sheng Windows SSDT)\n"
+                  "  # ACPI Tables (Kailua + Sheng Windows SSDT + MCFG_Sheng + IORT_Sheng)\n"
                   "  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
                   "  INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
                   "  FILE FREEFORM = 7E374E25-8E01-4FEE-87F2-390C23C606CD {\n"
@@ -92,8 +94,26 @@ jobs:
                   1,
               )
               fdf.write_text(txt)
+          else:
+              # Incremental container rebuild: ensure ShengPcie0Dxe + MCFG_Sheng + IORT_Sheng are present
+              if "ShengPcie0Dxe.inf" not in txt:
+                  txt = txt.replace(
+                      "  INF shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n",
+                      "  INF shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                      "  INF shengPkg/Drivers/ShengPcie0Dxe/ShengPcie0Dxe.inf\n",
+                      1,
+                  )
+              if "MCFG_Sheng.aml" not in txt:
+                  txt = txt.replace(
+                      "    SECTION RAW = shengPkg/AcpiTables/SSDT_Sheng.aml",
+                      "    SECTION RAW = shengPkg/AcpiTables/IORT_Sheng.aml\n"
+                      "    SECTION RAW = shengPkg/AcpiTables/MCFG_Sheng.aml\n"
+                      "    SECTION RAW = shengPkg/AcpiTables/SSDT_Sheng.aml",
+                      1,
+                  )
+              fdf.write_text(txt)
 
-          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + Open-Source UFS stack + SHENG_BOOT_GUARD=1 + PcdPlatformType="WP" are built in sheng.dsc
+          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + Open-Source UFS + PCIe0 + SHENG_BOOT_GUARD=1 + PcdPlatformType="WP" are built in sheng.dsc
           dsc = pkg / "sheng.dsc"
           dtxt = dsc.read_text().replace("DEFINE SHENG_BOOT_GUARD         = 0", "DEFINE SHENG_BOOT_GUARD         = 1")
           dtxt = dtxt.replace('gQcomPkgTokenSpaceGuid.PcdPlatformType|"LA"', 'gQcomPkgTokenSpaceGuid.PcdPlatformType|"WP"')
@@ -103,6 +123,7 @@ jobs:
                   "  UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf\n"
                   "\n[Components.common]\n"
                   "  shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                  "  shengPkg/Drivers/ShengPcie0Dxe/ShengPcie0Dxe.inf\n"
                   "  MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf\n"
                   "  MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf\n"
                   "  MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf\n"
@@ -110,13 +131,44 @@ jobs:
                   "  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
               )
               dsc.write_text(dtxt)
-          # 5. Map SM8550 UFSHCI MMIO (0x01D80000, 256 KiB) and carve out RSRV3 (0xEEB00000..0xF3600000) + cap unvalidated 5th GiB in MemoryMapLib.c!
+          elif "ShengPcie0Dxe.inf" not in dtxt:
+              dtxt = dtxt.replace(
+                  "  shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n",
+                  "  shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                  "  shengPkg/Drivers/ShengPcie0Dxe/ShengPcie0Dxe.inf\n",
+                  1,
+              )
+              dsc.write_text(dtxt)
+          # 5. Map SM8550 UFSHCI MMIO + GCC + PCIe0 PARF/PHY + PCIe0 ECAM/MEM and carve out RSRV3 + cap unvalidated 5th GiB in MemoryMapLib.c!
           mml = pkg / "Library/MemoryMapLib/MemoryMapLib.c"
           mtxt = mml.read_text()
           if "0x01D80000" not in mtxt:
               mtxt = mtxt.replace(
                   '{"CRYPTO0 CRYPTO",',
                   '{"UFS_MEM_UFS", 0x01D80000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"CRYPTO0 CRYPTO",',
+                  1,
+              )
+          if "0x00100000" not in mtxt:
+              mtxt = mtxt.replace(
+                  '{"IPC_ROUTER_TOP",',
+                  '{"GCC", 0x00100000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"IPC_ROUTER_TOP",',
+                  1,
+              )
+          if "0x01C00000" not in mtxt:
+              mtxt = mtxt.replace(
+                  '{"UFS_MEM_UFS",',
+                  '{"PCIE0_PARF_PHY", 0x01C00000, 0x00020000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"UFS_MEM_UFS",',
+                  1,
+              )
+          if "0x60000000" not in mtxt:
+              mtxt = mtxt.replace(
+                  '{"APSS_HM",',
+                  '{"APSS_HM",',
+                  1,
+              )
+              mtxt = mtxt.replace(
+                  '{"NOMAP 811D0000",',
+                  '{"PCIE0_ECAM_MEM", 0x60000000, 0x04000000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"NOMAP 811D0000",',
                   1,
               )
           # Use exact verified System RAM from live sheng /proc/iomem: 0xE7CB0000..0xFB800000 (exclude non-RAM 0xE671D000..0xE7CAFFFF and reserved 0xFB800000..0xFF7FFFFF!)
@@ -188,8 +240,9 @@ jobs:
               '    DEBUG ((DEBUG_ERROR, "UfsPassThru: SSU(Active, 0xD0) -> %r TargetSt=%x SK=%x ASC=%x\\n", Status, SsuPkt.TargetStatus, SsuSense[2], SsuSense[12]));\n'
               "  }"
           )
-          assert old_init in utxt, "Failed to locate UfsFinishDeviceInitialization call in UfsPassThru.c!"
-          ufs_pt.write_text(utxt.replace(old_init, new_init, 1))
+          if "SkipLinkStartup" not in utxt:
+              assert old_init in utxt, "Failed to locate UfsFinishDeviceInitialization call in UfsPassThru.c!"
+              ufs_pt.write_text(utxt.replace(old_init, new_init, 1))
 
           # 5a3. Use SIMPLE task attribute (0x00, matching Linux ufshcd) instead of ORDERED (BIT0) in UfsInitCommandUpiu,
           # and print OCS/Resp/Status/Lun/Cdb[0] if Target Failure ever occurs.
@@ -243,8 +296,9 @@ jobs:
                   "  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);\n"
                   "}"
               )
-              assert old_ho in btxt, "Failed to locate HandOffWatchdog in ShengBootGuardDxe.c!"
-              bg_c.write_text(btxt.replace(old_ho, new_ho, 1))
+              if "BR_WDT_DISABLE" not in btxt or old_ho in btxt:
+                  assert old_ho in btxt, "Failed to locate HandOffWatchdog in ShengBootGuardDxe.c!"
+                  bg_c.write_text(btxt.replace(old_ho, new_ho, 1))
 
           # 5a6. Fix KernelErrataPatcherLib MemoryAttribute for Germanium (TransferToKernelOffset=0x80 < ShellCodeSize=0x440,
           # so NewTransferToKernelAddr lands in the PE header page mWinloadBase-0x1000 which is RO+XP!).
@@ -266,8 +320,9 @@ jobs:
                   "  return Enable ? mMemoryAttributeProtocol->SetMemoryAttributes   (mMemoryAttributeProtocol, PatchBase, WinloadLength, EFI_MEMORY_RO)\n"
                   "                : mMemoryAttributeProtocol->ClearMemoryAttributes (mMemoryAttributeProtocol, PatchBase, WinloadLength, EFI_MEMORY_RO | EFI_MEMORY_XP);"
               )
-              assert old_ma in mtxt, "Failed to locate SetWinloadProtection in MemoryAttribute.c!"
-              ma_c.write_text(mtxt.replace(old_ma, new_ma, 1))
+              if "PatchBase" not in mtxt:
+                  assert old_ma in mtxt, "Failed to locate SetWinloadProtection in MemoryAttribute.c!"
+                  ma_c.write_text(mtxt.replace(old_ma, new_ma, 1))
           kh = kep_dir / "KernelErrataPatcherLib.h"
           if kh.is_file():
               kh.write_text(kh.read_text().replace("#define MAX_LOADER_RANGES 64", "#define MAX_LOADER_RANGES 256"))

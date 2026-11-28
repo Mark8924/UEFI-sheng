@@ -143,22 +143,84 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
         {
             Name (_HID, "QCOM7850")  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
-            Method (_STA, 0, NotSerialized)  // _STA: Status
+            Method (_STA, 0, NotSerialized)  // _STA: Status (disabled: native PCI0 + qcwlanhmt8380 owns WCN7850)
+            {
+                Return (Zero)
+            }
+        }
+
+        Device (PCI0)
+        {
+            Name (_HID, EisaId ("PNP0A08"))  // PCI Express Root Bridge
+            Name (_CID, EisaId ("PNP0A03"))  // PCI Root Bridge
+            Name (_UID, Zero)
+            Name (_SEG, Zero)
+            Name (_BBN, Zero)
+            Name (_CCA, One)                 // Hardware DMA coherent (sm8550.dtsi dma-coherent)
+
+            Method (_STA, 0, NotSerialized)
             {
                 Return (0x0F)
             }
 
-            Name (_CRS, ResourceTemplate ()  // _CRS: Current Resource Settings
+            Name (_PRT, Package (0x04)
             {
-                Memory32Fixed (ReadWrite,
-                    0x01C00000,         // Address Base
-                    0x00010000,         // Address Length
-                    )
-                Memory32Fixed (ReadWrite,
-                    0x60000000,         // Address Base
-                    0x00100000,         // Address Length
-                    )
+                // sm8550.dtsi pcie0 interrupt-map: SPI 149..152 -> GSIV 181..184 (0xB5..0xB8)
+                Package (0x04) { 0x0000FFFF, 0x00, Zero, 0x000000B5 },
+                Package (0x04) { 0x0000FFFF, 0x01, Zero, 0x000000B6 },
+                Package (0x04) { 0x0000FFFF, 0x02, Zero, 0x000000B7 },
+                Package (0x04) { 0x0000FFFF, 0x03, Zero, 0x000000B8 }
             })
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    0x0000,             // Granularity
+                    0x0000,             // Range Minimum (Bus 0)
+                    0x0001,             // Range Maximum (Bus 1)
+                    0x0000,             // Translation Offset
+                    0x0002,             // Length (2 buses)
+                    ,, )
+                DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x00000000,         // Granularity
+                    0x60300000,         // Range Minimum (sm8550.dtsi pcie0 MEM)
+                    0x63FFFFFF,         // Range Maximum
+                    0x00000000,         // Translation Offset
+                    0x03D00000,         // Length (61 MiB)
+                    ,, , AddressRangeMemory, TypeStatic)
+            })
+
+            Name (SUPP, Zero)
+            Name (CTRL, Zero)
+
+            Method (_OSC, 4, NotSerialized)
+            {
+                CreateDWordField (Arg3, Zero, CDW1)
+                If ((Arg0 == ToUUID ("33db4d5b-1ff7-401c-9657-7441c03dd766")))
+                {
+                    CreateDWordField (Arg3, 0x04, CDW2)
+                    CreateDWordField (Arg3, 0x08, CDW3)
+                    SUPP = CDW2
+                    CTRL = CDW3
+                    If ((Arg1 != One))
+                    {
+                        CDW1 |= 0x08
+                    }
+                    // Grant PCIe Native Hot Plug / PME / AER / Capability control
+                    CTRL &= 0x1F
+                    If ((CDW3 != CTRL))
+                    {
+                        CDW1 |= 0x10
+                    }
+                    CDW3 = CTRL
+                    Return (Arg3)
+                }
+                Else
+                {
+                    CDW1 |= 0x04
+                    Return (Arg3)
+                }
+            }
         }
 
         Device (AUD0)

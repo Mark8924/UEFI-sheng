@@ -1,0 +1,24 @@
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = ShengPcie0Dxe
+  FILE_GUID                      = 9F6B4E12-8550-4A1D-91A2-5348454E4703
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = ShengPcie0DxeEntry
+
+[Sources]
+  ShengPcie0Dxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Depex]
+  TRUE
