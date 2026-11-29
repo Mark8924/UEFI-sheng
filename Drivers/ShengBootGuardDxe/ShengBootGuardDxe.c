@@ -1,6 +1,5 @@
-// SPDX-License-Identifier: MIT
 #include <Uefi.h>
-#include <Library/DebugLib.h>
+#include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Guid/EventGroup.h>
 #include "../../Include/ShengBootGuard.h"
@@ -13,13 +12,6 @@ STATIC VOID EFIAPI PingWatchdog (EFI_EVENT Event, VOID *Context) {
 STATIC VOID EFIAPI HandOffWatchdog (EFI_EVENT Event, VOID *Context) {
   gBS->SetTimer (PingEvent, TimerCancel, 0);
   ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);
-  if (ShengWatchdogCall (BR_WDT_SET_TIME, 120000, 120000) != 0) {
-    if (ShengWatchdogCall (BR_WDT_SET_TIME, 60000, 60000) != 0) {
-      ShengWatchdogCall (BR_WDT_SET_TIME, 30000, 30000);
-    }
-  }
-  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_ENABLE, 0);
-  ShengWatchdogCall (BR_WDT_PING, 0, 0);
 }
 EFI_STATUS EFIAPI ShengBootGuardDxeEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   EFI_EVENT ExitEvent;

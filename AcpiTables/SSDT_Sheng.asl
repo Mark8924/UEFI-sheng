@@ -24,7 +24,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
     {
         Device (GPU0)
         {
-            Name (_HID, "QCOM0740")  // _HID: Hardware ID
+            Name (_HID, "QCOM0740")
+            Name (_S0W, 0x03)  // _HID: Hardware ID
             Name (_CID, "SHENG0740")  // _CID: Compatible ID
             Name (_UID, Zero)  // _UID: Unique ID
             Name (_CCA, Zero)  // _CCA: Cache Coherency Attribute
@@ -69,7 +70,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 
         Device (PERF)
         {
-            Name (_HID, "SHNG0001")  // _HID: Hardware ID
+            Name (_HID, "SHNG0001")
+            Name (_S0W, 0x04)  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
@@ -97,7 +99,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 
         Device (TPL0)
         {
-            Name (_HID, "NVTK3653")  // _HID: Hardware ID
+            Name (_HID, "NVTK3653")
+            Name (_S0W, 0x04)  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
@@ -121,6 +124,7 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
         {
             Name (_HID, "NANO8030")  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
+            Name (_S0W, 0x03)  // _S0W: S0 Device Wake State
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
                 Return (0x0F)
@@ -132,7 +136,7 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
                     0x00884000,         // Address Base
                     0x00004000,         // Address Length
                     )
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, )
+                Interrupt (ResourceConsumer, Level, ActiveHigh, SharedAndWake, ,, )
                 {
                     0x000000F0,
                 }
@@ -141,7 +145,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 
         Device (WCN0)
         {
-            Name (_HID, "QCOM7850")  // _HID: Hardware ID
+            Name (_HID, "QCOM7850")
+            Name (_S0W, 0x03)  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
             Method (_STA, 0, NotSerialized)  // _STA: Status (disabled: native PCI0 + qcwlanhmt8380 owns WCN7850)
             {
@@ -239,8 +244,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 
         Device (AUD0)
         {
-            Name (_HID, "SHNG0002")  // _HID: Hardware ID
-            Name (_CID, "S23A8550")  // _CID: Compatible ID
+            Name (_HID, "SHNG0002")
+            Name (_S0W, 0x04)  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
@@ -250,7 +255,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 
         Device (PWR0)
         {
-            Name (_HID, "SHNG0003")  // _HID: Hardware ID
+            Name (_HID, "SHNG0003")
+            Name (_S0W, 0x03)  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
@@ -262,6 +268,7 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
         {
             Name (_HID, "SHNG0004")  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
+            Name (_S0W, 0x03)  // _S0W: S0 Device Wake State (Hall lid cover)
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
                 Return (0x0F)
@@ -273,17 +280,21 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
                     0x00408000,         // IPCC Mailbox Base
                     0x00001000,         // IPCC Mailbox Length
                     )
+                Interrupt (ResourceConsumer, Level, ActiveHigh, SharedAndWake, ,, )
+                {
+                    0x000000F0,         // TLMM shared GPIO IRQ (Hall GPIO 171/172 wake)
+                }
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, )
                 {
-                    0x000000F0,         // TLMM shared GPIO IRQ (Hall GPIO 171/172)
-                    0x00000105,         // IPCC APSS->ADSP GIC_SPI 229 (GSIV 261)
+                    0x00000105,         // IPCC APSS->ADSP GIC_SPI 229 (GSIV 261, non-wake)
                 }
             })
         }
 
         Device (VID0)
         {
-            Name (_HID, "SHNG0008")  // SM8550 Iris v3 Hardware Video Decoder
+            Name (_HID, "SHNG0008")
+            Name (_S0W, 0x04)  // SM8550 Iris v3 Hardware Video Decoder
             Name (_UID, Zero)
             Name (_CCA, Zero)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
@@ -306,7 +317,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 
         Device (CAM0)
         {
-            Name (_HID, "SHNG0005")  // _HID: Hardware ID
+            Name (_HID, "SHNG0005")
+            Name (_S0W, 0x04)  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
@@ -335,7 +347,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 
         Device (USB1)
         {
-            Name (_HID, "SHNG0006")  // _HID: Hardware ID
+            Name (_HID, "SHNG0006")
+            Name (_S0W, 0x03)  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
@@ -346,6 +359,7 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
         Device (BTH0)
         {
             Name (_HID, "QCOM85B0")
+            Name (_S0W, 0x03)
             Name (_UID, Zero)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
@@ -363,10 +377,11 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
         {
             Name (_HID, "SHNG0007")
             Name (_UID, Zero)
+            Name (_S0W, 0x03)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
+                Interrupt (ResourceConsumer, Level, ActiveHigh, ExclusiveAndWake, ,, )
                 {
                     0x00000201,
                 }

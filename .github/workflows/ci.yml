@@ -1,4 +1,4 @@
-name: Build WinUEFI-sheng Image
+name: Build UEFI-sheng Image
 
 on:
   push:
@@ -388,7 +388,7 @@ jobs:
           export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
           python3 ./build_uefi.py -d sheng -r DEBUG
 
-      - name: Package BootShim + header_version=0 Android Boot Image (WinUEFI-sheng.img)
+      - name: Package BootShim + header_version=0 Android Boot Image (UEFI-sheng.img)
         run: |
           FD=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
           echo "Built FD=$FD"
@@ -415,8 +415,8 @@ jobs:
           struct.pack_into("<8sIIIIIIIIII", hdr, 0,
               b"ANDROID!", len(k), 0x00008000, 0, 0x02000000, 0, 0x00F00000, 0x00000100, psize, 0, 0)
           hdr[576:608] = id_bytes
-          Path("out_uefi/WinUEFI-sheng.img").write_bytes(bytes(hdr) + pad(k))
-          print("Packaged header_version=0 BootShim+splash WinUEFI-sheng.img cleanly!")
+          Path("out_uefi/UEFI-sheng.img").write_bytes(bytes(hdr) + pad(k))
+          print("Packaged header_version=0 BootShim+splash UEFI-sheng.img cleanly!")
           PY
           rm -f out_uefi/uefi.fd.gz out_uefi/uefi_kernel_dtb
           ls -lh out_uefi/
@@ -424,7 +424,7 @@ jobs:
       - name: Upload ACPI & UEFI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: winuefi-sheng-artifacts
+          name: uefi-sheng-artifacts
           path: |
             winuefi/AcpiTables/*.aml
             out_uefi/*
