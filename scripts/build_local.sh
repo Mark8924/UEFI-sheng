@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Local incremental build of WinUEFI-sheng.img inside persistent winuefi-builder ARM64 container
+# Local build of BOTH daily (UEFI-sheng.img) and test (UEFI-sheng-test.img) inside persistent winuefi-builder container
 cd /work
 iasl -p /winuefi/AcpiTables/SSDT_Sheng /winuefi/AcpiTables/SSDT_Sheng.asl
 python3 - << 'PY'
@@ -13,17 +13,14 @@ code = "\n".join(line[10:] if line.startswith("          ") else line for line i
 code = code.replace('"uefi-src/', '"/work/').replace("'uefi-src/", "'/work/").replace('"winuefi/', '"/winuefi/').replace("'winuefi/", "'/winuefi/")
 exec(compile(code, "ci_patch", "exec"), {})
 PY
-export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
-python3 ./build_uefi.py -d sheng -r DEBUG
-FD=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
-echo "Built FD=$FD"
-make -C /work/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x00300000
-mkdir -p /winuefi/out_local
-cp "$FD" /winuefi/out_local/SILICIUM_UEFI.fd
-cat /work/BootShim/BootShim.bin "$FD" | gzip -9 -c > /winuefi/out_local/uefi.fd.gz
-cat /winuefi/out_local/uefi.fd.gz /winuefi/Resources/sheng.dtb > /winuefi/out_local/uefi_kernel_dtb
-python3 - << 'PY'
-import struct, hashlib
+
+pack_img() {
+  local fd_path="$1"
+  local out_name="$2"
+  cat /work/BootShim/BootShim.bin "$fd_path" | gzip -9 -c > /winuefi/out_local/uefi.fd.gz
+  cat /winuefi/out_local/uefi.fd.gz /winuefi/Resources/sheng.dtb > /winuefi/out_local/uefi_kernel_dtb
+  OUT_IMG="/winuefi/out_local/${out_name}" python3 - << 'PY'
+import os, struct, hashlib
 from pathlib import Path
 k = Path("/winuefi/out_local/uefi_kernel_dtb").read_bytes()
 psize = 4096
@@ -39,8 +36,31 @@ hdr = bytearray(psize)
 struct.pack_into("<8sIIIIIIIIII", hdr, 0,
     b"ANDROID!", len(k), 0x00008000, 0, 0x02000000, 0, 0x00F00000, 0x00000100, psize, 0, 0)
 hdr[576:608] = id_bytes
-Path("/winuefi/out_local/WinUEFI-sheng.img").write_bytes(bytes(hdr) + pad(k))
-print("LOCAL_WINUEFI_8GB_OK")
+Path(os.environ["OUT_IMG"]).write_bytes(bytes(hdr) + pad(k))
+print("Packaged", os.environ["OUT_IMG"])
 PY
-rm -f /winuefi/out_local/uefi.fd.gz /winuefi/out_local/uefi_kernel_dtb
-ls -lh /winuefi/out_local/WinUEFI-sheng.img
+  rm -f /winuefi/out_local/uefi.fd.gz /winuefi/out_local/uefi_kernel_dtb
+}
+
+export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
+mkdir -p /winuefi/out_local
+make -C /work/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x00300000
+
+# 1. Build Daily UEFI-sheng.img (no SDAM 0x04, WDT disarmed)
+python3 ./build_uefi.py -d sheng -r DEBUG
+FD=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
+cp "$FD" /winuefi/out_local/SILICIUM_UEFI.fd
+pack_img "$FD" "UEFI-sheng.img"
+
+# 2. Incremental rebuild Test UEFI-sheng-test.img (SDAM 0x04 latch, WDT disarmed)
+SEC_C="/work/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c"
+{ echo "#define SHENG_AUTO_FASTBOOT_REBOOT 1"; cat "$SEC_C"; } > "${SEC_C}.tmp" && mv "${SEC_C}.tmp" "$SEC_C"
+python3 ./build_uefi.py -d sheng -r DEBUG
+FD_TEST=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
+cp "$FD_TEST" /winuefi/out_local/SILICIUM_UEFI_TEST.fd
+pack_img "$FD_TEST" "UEFI-sheng-test.img"
+# Restore daily ShengPlatformSecLib.c in /work
+cp /winuefi/Library/ShengPlatformSecLib/ShengPlatformSecLib.c "$SEC_C"
+
+ls -lh /winuefi/out_local/UEFI-sheng.img /winuefi/out_local/UEFI-sheng-test.img
+echo "LOCAL_UEFI_BOTH_OK"

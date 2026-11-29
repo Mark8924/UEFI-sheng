@@ -205,16 +205,12 @@ PlatformInitialize (VOID)
   } else if (Mark == 0) {
     Mark = -1;
   }
-  INT64 Status = ShengWatchdogCall (BR_WDT_STATUS, 0, 0);
-  INT64 Set = -1, Enable = -1;
-  if (Mark == 0 && Status == 0) {
-    ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);
-    Set = ShengWatchdogCall (BR_WDT_SET_TIME, BR_WDT_TIMEOUT_MS, BR_WDT_TIMEOUT_MS);
-    if (Set == 0) Enable = ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_ENABLE, 0);
-  }
-  DEBUG ((DEBUG_ERROR, "Sheng guard (TEST): mark=%d %02x->%02x status=%Ld set=%Ld enable=%Ld\n",
-          Mark, Before, After, Status, Set, Enable));
-  if (Mark != 0 || Status != 0 || Set != 0 || Enable != 0) {
+  /* Test build: set SDAM 0x04 so any reboot/crash returns to fastboot automatically,
+   * but keep TZ WDT disarmed so interactive Windows testing never hits a 30s WDT reset. */
+  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);
+  DEBUG ((DEBUG_ERROR, "Sheng guard (TEST): mark=%d %02x->%02x (WDT disarmed)\n",
+          Mark, Before, After));
+  if (Mark != 0) {
     ShengWatchdogCall (0x84000009, 0, 0);
     for (;;) __asm__ volatile ("wfe");
   }

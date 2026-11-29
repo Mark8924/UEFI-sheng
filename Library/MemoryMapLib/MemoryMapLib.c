@@ -233,12 +233,14 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Inputs[0] = (SHENG_RAM_RANGE){0, 0};
   BOOLEAN HasInitrd = ShengInitrd (Fdt, &Inputs[0]);
   BOOLEAN HasHighBank = FALSE;
+  UINT64 HighBankTop = 0;
   for (UINTN I = 0; I < FreeCount; I++) {
     UINT64 Base = Free[I].Base;
     UINT64 End = Free[I].End;
     if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
           (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return; }
     if (Base == 0x8c0000000ULL && End >= 0xa00000000ULL) { HasHighBank = TRUE; }
+    if (Base >= 0x880000000ULL && End > HighBankTop) { HighBankTop = End; }
     for (UINTN J = 0; J < I; J++) {
       if (Base < Free[J].End && End > Free[J].Base) { return; }
     }
@@ -269,13 +271,17 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   //   - 0xA8000000..0xB8000000 (contains live reserved aa250000, b7cee000, b7eef000)
   //   - 0xFB800000..0xFF800000 (64 MiB live reserved fb800000..ff7fffff)
   //   - 0x8BB300000..0x8C0000000 (DxeCore synchronous external abort boundary)
-  //   - 0x9C0000000..0xA00000000 (live reserved 9c5840000..9ffffffff)
+  //   - Top 1 GiB of high DRAM bank (ABL/TZ carveout at top of RAM on 8GB/12GB/16GB SKUs:
+  //     0x9C0000000..0xA00000000 on 8GB, 0xAC0000000..0xB00000000 on 12GB, 0xBC0000000..0xC00000000 on 16GB)
+  SHENG_RAM_RANGE HighTopCut = (HighBankTop >= 0x900000000ULL)
+    ? (SHENG_RAM_RANGE){HighBankTop - 0x40000000ULL, HighBankTop}
+    : (SHENG_RAM_RANGE){0x9c0000000ULL, 0xa00000000ULL};
   if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xa8000000ULL, 0xb8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xfb800000ULL, 0xff800000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8bb300000ULL, 0x8c0000000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x9c0000000ULL, 0xa00000000ULL}) ||
+      !ShengCut (Free, &FreeCount, HighTopCut) ||
       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {

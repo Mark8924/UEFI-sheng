@@ -55,7 +55,7 @@ jobs:
               if p.is_file():
                   out = []
                   for l in p.read_text().splitlines():
-                      if "UniXNUPkg" in l or "DarwinBootPkg" in l:
+                      if "UniXNUPkg" in l or "DarwinBootPkg" in l or "ShengBootMemoryDxe" in l:
                           continue
                       l = l.replace("Binaries/sheng/MdeModulePkg/", "MdeModulePkg/")
                       if rel in ("Include/APRIORI.inc", "Include/RAW.inc") and "Binaries/sheng/" in l:
