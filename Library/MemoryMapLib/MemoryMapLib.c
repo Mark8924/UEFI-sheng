@@ -65,8 +65,8 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
   // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
   {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  // Full five-GiB extent reported by the hardware SMEM partition table (8c0000000..9ffffffff).
-  {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // Cap strictly below live /proc/iomem reserved 0x9C5840000..0x9FFFFFFFF (not listed in /reserved-memory!).
+  {"DRAM bank 1 high", 0x8C0000000, 0x100000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"GCC", 0x00100000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
@@ -264,9 +264,18 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   for (UINTN I = 0; I < ReservedCount; I++) {
     if (!ShengCut (Free, &FreeCount, Reserved[I])) { return; }
   }
-  // Keep the ADSP's fixed DMA buffer and both ABL handoff inputs out of DXE allocations.
-  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000, 0xd0010000}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000, 0xd8000000}) ||
+  // Keep ADSP fixed DMA buffers AND all live /proc/iomem reserved regions not listed in /reserved-memory
+  // strictly out of Free[] so neither static entries nor lines 357..361 can ever hand them to Windows:
+  //   - 0xA8000000..0xB8000000 (contains live reserved aa250000, b7cee000, b7eef000)
+  //   - 0xFB800000..0xFF800000 (64 MiB live reserved fb800000..ff7fffff)
+  //   - 0x8BB300000..0x8C0000000 (DxeCore synchronous external abort boundary)
+  //   - 0x9C0000000..0xA00000000 (live reserved 9c5840000..9ffffffff)
+  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xa8000000ULL, 0xb8000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xfb800000ULL, 0xff800000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8bb300000ULL, 0x8c0000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x9c0000000ULL, 0xa00000000ULL}) ||
       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
@@ -284,19 +293,12 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
 
   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
     EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
-    /* Every enabled /reserved-memory node (including mpss_region if active) has already been
-     * subtracted from Free[] above, so reclaiming these static placeholders only releases RAM
-     * proven free by the live ABL FDT (matching Linux /proc/iomem 7.29 GiB System RAM). */
-    /* Reclaim proven Linux System RAM regions (Kernel 256M + PIL 264.5M + FB800000 64M = +584.5 MiB -> ~7.4 GiB usable!).
-     * Every enabled /reserved-memory node in the live ABL FDT was already subtracted from Free[] above. */
     BOOLEAN Reclaim = AsciiStrCmp (D.Name, "NOMAP 811D0000") == 0 ||
       AsciiStrCmp (D.Name, "RSRV0 gap0") == 0 ||
       (D.Address == 0x81a40000 && AsciiStrCmp (D.Name, "XBL Ramdump") == 0) ||
       AsciiStrCmp (D.Name, "RSRV1") == 0 || AsciiStrCmp (D.Name, "PIL Reserved gap1") == 0 ||
       AsciiStrCmp (D.Name, "NOMAP FFE00000") == 0 ||
-      AsciiStrCmp (D.Name, "Kernel") == 0 ||
-      AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0 ||
-      AsciiStrCmp (D.Name, "Reserved 0xFB800000") == 0;
+      (MpssDisabled && AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0);
     // Existing free memory is also bounded by the live bank table. In particular,
     // the stale 0xe671d000 run must not include the inaccessible firmware gap.
     BOOLEAN ExistingFree = D.MemoryType == Conv && D.ResourceType == SYS_MEM;
@@ -336,6 +338,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   }
   // Map handoff inputs that lie in gaps in the original firmware map.
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
+    if (I == 0 && !HasInitrd) { continue; }
     SHENG_RAM_RANGE Missing[SHENG_RANGE_LIMIT] = {Inputs[I]};
     UINTN MissingCount = 1;
     for (UINTN J = 0; J < Count; J++) {
