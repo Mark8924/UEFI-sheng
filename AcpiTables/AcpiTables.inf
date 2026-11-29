@@ -6,15 +6,14 @@
   VERSION_STRING                 = 1.0
 
 [Sources]
-  APIC.aml
+  APIC_Gicv2m.aml
   CSRT.aml
   DBG2.aml
   DSDT_MTP.aml
   FACP.aml
   FACS.aml
   GTDT.aml
-  IORT.aml
-  MCFG.aml
+  MCFG_Sheng.aml
   PPTT.aml
   SPCR.aml
   SSDT_Sheng.aml

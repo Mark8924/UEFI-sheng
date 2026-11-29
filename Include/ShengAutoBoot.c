@@ -23,6 +23,44 @@ ShengCountProtocol (IN EFI_GUID *Guid)
 }
 
 STATIC VOID
+ShengFlushLogs (IN EFI_FILE_PROTOCOL *Root, IN UINT32 FsIdx, IN CONST CHAR16 *BootPath, IN UINTN UfsCount, IN UINTN BlkCount)
+{
+  EFI_FILE_PROTOCOL *LogFile = NULL;
+  if (!EFI_ERROR (Root->Open (Root, &LogFile, L"\\uefi_boot.log",
+      EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0))) {
+    CHAR8 Msg[192];
+    UINTN Len = AsciiSPrint (Msg, sizeof (Msg),
+      "ShengUEFI: FS=%u Boot=%s UFS=%u BLK=%u\r\n",
+      FsIdx, BootPath, (UINT32)UfsCount, (UINT32)BlkCount);
+    LogFile->Write (LogFile, &Len, Msg);
+    LogFile->Flush (LogFile);
+    LogFile->Close (LogFile);
+  }
+  volatile UINT32 *LogHdr = (volatile UINT32 *)(UINTN)0xA7605000ULL;
+  if (LogHdr[0] == 0x474C4853U && LogHdr[1] > 0U) {
+    UINT32 Total = LogHdr[1];
+    UINT8 *LogRing = (UINT8 *)(UINTN)0xA7605010ULL;
+    UINTN DumpLen = (Total > 0x6FF0U) ? 0x6FF0U : (UINTN)Total;
+    UINT8 *Flat = AllocatePool (DumpLen);
+    if (Flat != NULL) {
+      UINT32 Start = (Total > 0x6FF0U) ? (Total % 0x6FF0U) : 0U;
+      for (UINTN k = 0; k < DumpLen; k++) {
+        Flat[k] = LogRing[(Start + k) % 0x6FF0U];
+      }
+      EFI_FILE_PROTOCOL *RingFile = NULL;
+      if (!EFI_ERROR (Root->Open (Root, &RingFile, L"\\uefi_ring.log",
+          EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0))) {
+        UINTN WLen = DumpLen;
+        RingFile->Write (RingFile, &WLen, Flat);
+        RingFile->Flush (RingFile);
+        RingFile->Close (RingFile);
+      }
+      FreePool (Flat);
+    }
+  }
+}
+
+STATIC VOID
 ShengTryBootFromAllFs (VOID)
 {
   EFI_STATUS  Status;
@@ -73,6 +111,7 @@ ShengTryBootFromAllFs (VOID)
       Status = Root->Open (Root, &File, (CHAR16 *)Paths[P], EFI_FILE_MODE_READ, 0);
       if (!EFI_ERROR (Status)) {
         File->Close (File);
+        ShengFlushLogs (Root, (UINT32)I, Paths[P], UfsCount, BlkCount);
         Root->Close (Root);
         EFI_DEVICE_PATH_PROTOCOL *DevPath = FileDevicePath (Handles[I], Paths[P]);
         EFI_HANDLE ImageHandle = NULL;

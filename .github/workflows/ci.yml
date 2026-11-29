@@ -70,8 +70,8 @@ jobs:
           fdf = pkg / "sheng.fdf"
           txt = fdf.read_text()
           if "7E374E25-8E01-4FEE-87F2-390C23C606CD" not in txt:
-              # Install core ACPI tables + Sheng PCIe0 ECAM (MCFG_Sheng) + ITS-only IORT (IORT_Sheng)
-              safe_aml = {"APIC.aml", "FACP.aml", "GTDT.aml", "PPTT.aml", "DSDT_MTP.aml", "SSDT_Sheng.aml", "MCFG_Sheng.aml", "IORT_Sheng.aml"}
+              # Install core ACPI tables + GICv2m MSI Frame (APIC_Gicv2m) + Sheng PCIe0 ECAM (MCFG_Sheng)
+              safe_aml = {"APIC_Gicv2m.aml", "FACP.aml", "GTDT.aml", "PPTT.aml", "DSDT_MTP.aml", "SSDT_Sheng.aml", "MCFG_Sheng.aml"}
               aml_sections = "\n".join(
                   f"    SECTION RAW = shengPkg/AcpiTables/{name}"
                   for name in sorted(p.name for p in acpi_dst.glob("*.aml") if p.name in safe_aml)
@@ -267,9 +267,9 @@ jobs:
                   "    UINT8 *LogRing = (UINT8 *)(UINTN)0xA7605010ULL;\n"
                   "    if (LogHdr[0] != 0x474C4853U) { LogHdr[0] = 0x474C4853U; LogHdr[1] = 0; }\n"
                   "    UINT32 Pos = LogHdr[1];\n"
-                  "    for (UINTN k = 0; k < NumberOfBytes; k++) { LogRing[Pos % 0x7FF0U] = Buffer[k]; Pos++; }\n"
+                  "    for (UINTN k = 0; k < NumberOfBytes; k++) { LogRing[Pos % 0x6FF0U] = Buffer[k]; Pos++; }\n"
                   "    LogHdr[1] = Pos;\n"
-                  "    WriteBackDataCacheRange ((VOID *)(UINTN)0xA7605000ULL, 0x8000U);\n"
+                  "    WriteBackDataCacheRange ((VOID *)(UINTN)0xA7605000ULL, 0x7000U);\n"
                   "  }\n\n"
                   "  // Write Debug Message to Frame Buffer"
               )

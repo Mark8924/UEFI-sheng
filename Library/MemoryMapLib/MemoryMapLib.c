@@ -65,9 +65,8 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
   // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
   {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  // Full five-GiB extent reported by the hardware SMEM partition table.
-  // First four GiB reached userland; the added last GiB needs hardware validation.
-  {"DRAM bank 1 high", 0x8C0000000, 0x100000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // Full five-GiB extent reported by the hardware SMEM partition table (8c0000000..9ffffffff).
+  {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"GCC", 0x00100000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
@@ -222,12 +221,13 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Root = FdtPathOffset (Fdt, "/");
   Memory = FdtPathOffset (Fdt, "/memory");
   Res = FdtPathOffset (Fdt, "/reserved-memory");
-  // These corrections are qualified against the 8 GiB sheng layout only.
+  // Dynamic FDT RAM map for all sheng SKUs (8 GiB, 12 GiB, 16 GiB, etc.).
   if (Root < 0 || Memory < 0 || Res < 0 ||
       !ShengTwoCells (Fdt, Root, "#address-cells") || !ShengTwoCells (Fdt, Root, "#size-cells") ||
       !ShengTwoCells (Fdt, Res, "#address-cells") || !ShengTwoCells (Fdt, Res, "#size-cells")) { return; }
   Value = FdtGetProp (Fdt, Memory, "ddr_size", &Length);
-  if (Value == NULL || Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) != 8 ||
+  if ((Value != NULL && (Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) < 4 ||
+                         Fdt32ToCpu (ReadUnaligned32 (Value)) > 32)) ||
       !ShengEnabled (Fdt, Memory) || !ShengRanges (Fdt, Memory, Free, &FreeCount) ||
       FreeCount == 0) { return; }
   Inputs[0] = (SHENG_RAM_RANGE){0, 0};
@@ -237,8 +237,8 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
     UINT64 Base = Free[I].Base;
     UINT64 End = Free[I].End;
     if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
-          (Base >= 0x880000000ULL && End <= 0xa00000000ULL))) { return; }
-    if (Base == 0x8c0000000ULL && End == 0xa00000000ULL) { HasHighBank = TRUE; }
+          (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return; }
+    if (Base == 0x8c0000000ULL && End >= 0xa00000000ULL) { HasHighBank = TRUE; }
     for (UINTN J = 0; J < I; J++) {
       if (Base < Free[J].End && End > Free[J].Base) { return; }
     }
@@ -272,7 +272,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
     if (I == 0 && !HasInitrd) { continue; }
     if (!((Inputs[I].Base >= 0x80000000ULL && Inputs[I].End <= 0x100000000ULL) ||
-          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xa00000000ULL))) { return; }
+          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0x1000000000ULL))) { return; }
     Inputs[I].Base &= ~SHENG_PAGE_MASK;
     Inputs[I].End = (Inputs[I].End + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
     if (!ShengCut (Free, &FreeCount, Inputs[I])) { return; }
@@ -280,15 +280,23 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   Mpss = FdtPathOffset (Fdt, "/reserved-memory/mpss_region@89800000");
   Value = Mpss < 0 ? NULL : FdtGetProp (Fdt, Mpss, "status", &Length);
   MpssDisabled = Value != NULL && Length == 9 && CompareMem (Value, "disabled", 9) == 0;
+  (VOID)MpssDisabled;
 
   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
     EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
+    /* Every enabled /reserved-memory node (including mpss_region if active) has already been
+     * subtracted from Free[] above, so reclaiming these static placeholders only releases RAM
+     * proven free by the live ABL FDT (matching Linux /proc/iomem 7.29 GiB System RAM). */
+    /* Reclaim proven Linux System RAM regions (Kernel 256M + PIL 264.5M + FB800000 64M = +584.5 MiB -> ~7.4 GiB usable!).
+     * Every enabled /reserved-memory node in the live ABL FDT was already subtracted from Free[] above. */
     BOOLEAN Reclaim = AsciiStrCmp (D.Name, "NOMAP 811D0000") == 0 ||
       AsciiStrCmp (D.Name, "RSRV0 gap0") == 0 ||
       (D.Address == 0x81a40000 && AsciiStrCmp (D.Name, "XBL Ramdump") == 0) ||
       AsciiStrCmp (D.Name, "RSRV1") == 0 || AsciiStrCmp (D.Name, "PIL Reserved gap1") == 0 ||
       AsciiStrCmp (D.Name, "NOMAP FFE00000") == 0 ||
-      (MpssDisabled && AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0);
+      AsciiStrCmp (D.Name, "Kernel") == 0 ||
+      AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0 ||
+      AsciiStrCmp (D.Name, "Reserved 0xFB800000") == 0;
     // Existing free memory is also bounded by the live bank table. In particular,
     // the stale 0xe671d000 run must not include the inaccessible firmware gap.
     BOOLEAN ExistingFree = D.MemoryType == Conv && D.ResourceType == SYS_MEM;

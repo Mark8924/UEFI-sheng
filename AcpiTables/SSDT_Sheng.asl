@@ -149,14 +149,24 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
             }
         }
 
+        Device (RES0)
+        {
+            Name (_HID, EisaId ("PNP0C02"))  // PCIe0 DBI+ATU+ECAM window reservation (0x60000000..0x601FFFFF)
+            Name (_UID, 0x50)
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x60000000, 0x00200000)
+            })
+        }
+
         Device (PCI0)
         {
             Name (_HID, EisaId ("PNP0A08"))  // PCI Express Root Bridge
             Name (_CID, EisaId ("PNP0A03"))  // PCI Root Bridge
             Name (_UID, Zero)
             Name (_SEG, Zero)
-            Name (_BBN, Zero)
-            Name (_CCA, One)                 // Hardware DMA coherent (sm8550.dtsi dma-coherent)
+            Name (_BBN, One)                 // Bus 1 only (WCN7850 01:00.0 directly)
+            Name (_CCA, One)                 // Hardware-coherent DMA via SM8550 apps_smmu G735 M=0 coherent override
 
             Method (_STA, 0, NotSerialized)
             {
@@ -176,10 +186,10 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode,
                     0x0000,             // Granularity
-                    0x0000,             // Range Minimum (Bus 0)
+                    0x0001,             // Range Minimum (Bus 1)
                     0x0001,             // Range Maximum (Bus 1)
                     0x0000,             // Translation Offset
-                    0x0002,             // Length (2 buses)
+                    0x0001,             // Length (1 bus)
                     ,, )
                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x00000000,         // Granularity
@@ -190,36 +200,40 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
                     ,, , AddressRangeMemory, TypeStatic)
             })
 
-            Name (SUPP, Zero)
-            Name (CTRL, Zero)
-
             Method (_OSC, 4, NotSerialized)
             {
                 CreateDWordField (Arg3, Zero, CDW1)
                 If ((Arg0 == ToUUID ("33db4d5b-1ff7-401c-9657-7441c03dd766")))
                 {
-                    CreateDWordField (Arg3, 0x04, CDW2)
-                    CreateDWordField (Arg3, 0x08, CDW3)
-                    SUPP = CDW2
-                    CTRL = CDW3
                     If ((Arg1 != One))
                     {
                         CDW1 |= 0x08
                     }
-                    // Grant PCIe Native Hot Plug / PME / AER / Capability control
-                    CTRL &= 0x1F
-                    If ((CDW3 != CTRL))
+                    Else
                     {
-                        CDW1 |= 0x10
+                        CreateDWordField (Arg3, 0x08, CDW3)
+                        If (((CDW3 & 0xFFFFFFFB) != Zero))
+                        {
+                            CDW3 &= 0x04
+                            CDW1 |= 0x10
+                        }
                     }
-                    CDW3 = CTRL
-                    Return (Arg3)
                 }
                 Else
                 {
                     CDW1 |= 0x04
-                    Return (Arg3)
                 }
+                Return (Arg3)
+            }
+
+            Method (_DSM, 4, Serialized)
+            {
+                If ((Arg0 == ToUUID ("e5c937d0-3553-4d7a-9117-ea4d19c3434d")))
+                {
+                    If ((Arg2 == Zero)) { Return (Buffer () { 0x21 }) }
+                    If ((Arg2 == 0x05)) { Return (One) }
+                }
+                Return (Buffer () { Zero })
             }
         }
 
@@ -255,9 +269,37 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
 
             Name (_CRS, ResourceTemplate ()  // _CRS: Current Resource Settings
             {
+                Memory32Fixed (ReadWrite,
+                    0x00408000,         // IPCC Mailbox Base
+                    0x00001000,         // IPCC Mailbox Length
+                    )
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, )
                 {
-                    0x000000F0,
+                    0x000000F0,         // TLMM shared GPIO IRQ (Hall GPIO 171/172)
+                    0x00000105,         // IPCC APSS->ADSP GIC_SPI 229 (GSIV 261)
+                }
+            })
+        }
+
+        Device (VID0)
+        {
+            Name (_HID, "SHNG0008")  // SM8550 Iris v3 Hardware Video Decoder
+            Name (_UID, Zero)
+            Name (_CCA, Zero)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite,
+                    0x0AA00000,         // Iris v3 Core MMIO
+                    0x000F0000,
+                    )
+                Memory32Fixed (ReadWrite,
+                    0x0AAF0000,         // VIDEO_CC Clock/GDSC Controller
+                    0x00010000,
+                    )
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
+                {
+                    0x000000CE,         // GIC_SPI 174 (GSIV 206)
                 }
             })
         }
@@ -274,13 +316,20 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
             Name (_CRS, ResourceTemplate ()  // _CRS: Current Resource Settings
             {
                 Memory32Fixed (ReadWrite,
-                    0x0AC00000,         // Address Base
-                    0x00020000,         // Address Length
+                    0x0AC00000,         // CAMSS + CCI + CSID + VFE + CSIPHY
+                    0x00100000,
                     )
                 Memory32Fixed (ReadWrite,
-                    0x0AD00000,         // Address Base
-                    0x00010000,         // Address Length
+                    0x0ADE0000,         // CAM_CC
+                    0x00020000,
                     )
+                Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive, ,, )
+                {
+                    0x0000027D,         // CSID_LITE0 (GIC_SPI 605 + 32 = 637)
+                    0x00000198,         // CSID_LITE1 (GIC_SPI 376 + 32 = 408)
+                    0x000001CA,         // CCI0       (GIC_SPI 426 + 32 = 458)
+                    0x000001CB,         // CCI1       (GIC_SPI 427 + 32 = 459)
+                }
             })
         }
 
@@ -322,6 +371,13 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
                     0x00000201,
                 }
             })
+        }
+
+        Device (WIRQ)
+        {
+            Name (_HID, "SHNG0009")  // Disabled: MADT GIC_MSI_FRAME(13) at 0x17110000 natively owns SPIs 800..831
+            Name (_UID, Zero)
+            Method (_STA, 0, NotSerialized) { Return (Zero) }
         }
     }
 }

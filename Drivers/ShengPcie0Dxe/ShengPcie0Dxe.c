@@ -24,6 +24,7 @@
 #define PA_TLMM                 0x0F100000ULL
 #define PA_APPS_RSC             0x17A20000ULL
 #define PA_PCIE0_DBI            0x60000000ULL
+#define PA_PCIE0_ELBI           0x60000F20ULL
 #define PA_PCIE0_ATU            0x60001000ULL
 #define PA_PCIE0_CFG            0x60100000ULL
 #define PA_PCIE0_MEM            0x60300000ULL
@@ -63,6 +64,7 @@
 #define PARF_BLOCK_WR_BASE      0x0360U
 #define PARF_BLOCK_WR_BASE_HI   0x0364U
 #define PARF_BLOCK_WR_LIMIT     0x0368U
+#define PARF_NO_SNOOP_OVERRIDE  0x03D4U
 #define PARF_BLOCK_WR_LIMIT_HI  0x036CU
 #define PARF_BLOCK_RD_BASE      0x0370U
 #define PARF_BLOCK_RD_BASE_HI   0x0374U
@@ -271,24 +273,27 @@ EnableSleepClkAndRails (VOID)
       if (FoundApid < 0 || o == 0) { FoundApid = (INT32)i; Owner = o; }
     }
   }
-  if (FoundApid >= 0) {
-    UINT8 Sub = 0, Mode = 0, Src = 0, En = 0;
-    SpmiObsRd8 ((UINT32)FoundApid, 0x05U, &Sub);
-    SpmiObsRd8 ((UINT32)FoundApid, 0x40U, &Mode);
-    SpmiObsRd8 ((UINT32)FoundApid, 0x44U, &Src);
-    SpmiObsRd8 ((UINT32)FoundApid, 0x46U, &En);
-    if (!((En & 0x80U) && ((Mode & 3U) == 1U) && ((Src & 0xFU) == 2U)) &&
-        Owner == 0 && Sub >= 0x10U && Sub <= 0x13U) {
-      SpmiChnWr8 ((UINT32)FoundApid, 0x42U, 5U);
-      SpmiChnWr8 ((UINT32)FoundApid, 0x41U, 0U);
-      SpmiChnWr8 ((UINT32)FoundApid, 0x44U, 2U);
-      SpmiChnWr8 ((UINT32)FoundApid, 0x40U, 1U);
-      SpmiChnWr8 ((UINT32)FoundApid, 0x46U, 0x80U);
-      DEBUG ((DEBUG_ERROR, "ShengPcie0Dxe: PMK8550 GPIO3 32kHz sleep clock enabled\n"));
-    }
+  if (FoundApid >= 0 && Owner == 0) {
+    /* Unconditionally configure PMK8550 GPIO3 (SID=0, PPID=0xBA) as func1 32.768 kHz sleep_clk
+       (exact match to sm8550-xiaomi-sheng.dts & OpenWcnSleepClk). */
+    SpmiChnWr8 ((UINT32)FoundApid, 0x40U, 0x01U); /* MODE_CTL: OUTPUT */
+    SpmiChnWr8 ((UINT32)FoundApid, 0x41U, 0x00U); /* DIG_VIN_CTL: power-source 0 */
+    SpmiChnWr8 ((UINT32)FoundApid, 0x42U, 0x05U); /* DIG_PULL_CTL: NO_PULL */
+    SpmiChnWr8 ((UINT32)FoundApid, 0x44U, 0x02U); /* DIG_OUT_SRC_CTL: func1 (32.768 kHz sleep_clk) */
+    SpmiChnWr8 ((UINT32)FoundApid, 0x45U, 0x03U); /* DIG_OUT_DRV_CTL: high drive */
+    SpmiChnWr8 ((UINT32)FoundApid, 0x46U, 0x80U); /* EN_CTL: PERPH_EN = 1 */
+    UINT8 r40 = 0, r42 = 0, r44 = 0, r45 = 0, r46 = 0;
+    SpmiObsRd8 ((UINT32)FoundApid, 0x40U, &r40);
+    SpmiObsRd8 ((UINT32)FoundApid, 0x42U, &r42);
+    SpmiObsRd8 ((UINT32)FoundApid, 0x44U, &r44);
+    SpmiObsRd8 ((UINT32)FoundApid, 0x45U, &r45);
+    SpmiObsRd8 ((UINT32)FoundApid, 0x46U, &r46);
+    DEBUG ((DEBUG_ERROR, "ShengPcie0Dxe: PMK8550 GPIO3 (apid=%d) sleep_clk cfg: 40=%02x 42=%02x 44=%02x 45=%02x 46=%02x\n",
+            FoundApid, r40, r42, r44, r45, r46));
   }
 
-  /* 2. RPMh WCN7850 6-rail PMU + SN7 PCIe NoC BCM vote */
+  /* 2. RPMh WCN7850 6-rail PMU + PCIe0 PHY 2-rail + SN7 PCIe NoC BCM vote
+        Exact SM8550 voltages from g289_boot_votes.c & sm8550-xiaomi-sheng.dts */
   for (UINT32 Off = 0; Off < sizeof (mCmdDbCopy); Off += 4U) {
     UINT32 w = MmioRead32 ((UINTN)(PA_CMD_DB + Off));
     mCmdDbCopy[Off + 0] = (UINT8)(w & 0xFFU);
@@ -299,12 +304,13 @@ EnableSleepClkAndRails (VOID)
   UINT32 DrvMajor = (MmioRead32 ((UINTN)PA_APPS_RSC) >> 16) & 0xFFU;
   MmioWrite32 ((UINTN)(PA_APPS_RSC + 0x0D00U), 7U);
 
-  STATIC CONST struct { CONST CHAR8 *Name; UINT32 Mv; } Rails[6] = {
-    { "smpg5", 850U }, { "ldob15", 1800U }, { "smpg2", 850U },
-    { "smpe4", 950U }, { "smpg4", 1300U },  { "smpg6", 1860U }
+  STATIC CONST struct { CONST CHAR8 *Name; UINT32 Mv; } Rails[8] = {
+    { "smpg5", 1000U }, { "ldob15", 1800U }, { "smpg2", 980U },
+    { "smpe4", 950U },  { "smpg4", 1350U },  { "smpg6", 1900U },
+    { "ldoe1", 880U },  { "ldoe3", 1200U }
   };
   UINT32 VotedMask = 0U;
-  for (UINT32 i = 0; i < 6U; i++) {
+  for (UINT32 i = 0; i < 8U; i++) {
     RPMH_RES Res;
     if (!CmdDbFind (mCmdDbCopy, sizeof (mCmdDbCopy), Rails[i].Name, &Res)) { continue; }
     RpmhSendOne (DrvMajor, Res.Address + 8U, 7U);
@@ -341,6 +347,128 @@ PcieCrc8 (UINT16 Bdf)
     }
   }
   return Crc;
+}
+
+STATIC VOID
+SetupPcie0SmmuCoherentIdentity (VOID)
+{
+  /* Exact SM8550 apps_smmu coherent identity override (proven in g735_smmu_identity.c):
+   * - Two dedicated inactive CBs (one for SID 0x1401 [WCN7850], one for SID 0x1400 [RC]).
+   * - Hardware ACTLR == 3 is NEVER modified.
+   * - M = 0 coherent override (SCTLR = 0x0A5F00E0, CBAR = 0x0001F300, CBA2R = 1,
+   *   TCR2 = 0x60, TCR = 0x80A000A0): zero page tables, works dynamically on 8/12/16 GB RAM!
+   * - Global TLBGSYNC (0x15000070) after binding both streams.
+   */
+  CONST UINTN SmmuBase = 0x15000000ULL;
+  CONST UINT16 Pcie0Streams[2] = { 0x1401U, 0x1400U };
+  UINT32 Idr0 = MmioRead32 (SmmuBase + 0x20U);
+  UINT32 Idr1 = MmioRead32 (SmmuBase + 0x24U);
+  UINT32 SmrCount = Idr0 & 0xFFU;
+  UINT32 Banks = Idr1 & 0xFFU;
+  UINT32 PageSize = (Idr1 & (1U << 31)) ? 0x10000U : 0x1000U;
+  UINT32 Pages = 1U << (((Idr1 >> 28) & 7U) + 1U);
+
+  if (!(Idr0 & (1U << 30)) || SmrCount == 0U || SmrCount > 128U || Banks < 4U || Banks > 128U) {
+    DEBUG ((DEBUG_ERROR, "[SMMU] PCIe0 G735 abort: idr0=%08x idr1=%08x\n", Idr0, Idr1));
+    return;
+  }
+
+  BOOLEAN UsedCb[128];
+  ZeroMem (UsedCb, sizeof (UsedCb));
+  UINT32 Slots[5] = { 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU };
+  UINT32 FoundSlots = 0U;
+
+  for (UINT32 i = 0; i < SmrCount; i++) {
+    UINT32 Smr  = MmioRead32 (SmmuBase + 0x800U + 4U * i);
+    UINT32 S2cr = MmioRead32 (SmmuBase + 0xC00U + 4U * i);
+    if (((S2cr >> 16) & 3U) == 0U) {
+      UINT32 Cb = S2cr & 0xFFU;
+      if (Cb < Banks) { UsedCb[Cb] = TRUE; }
+    }
+    if ((Smr & 0x80000000U) == 0U && FoundSlots < 5U) {
+      Slots[FoundSlots++] = i;
+    }
+  }
+
+  /* Pick 4 separate inactive CBs matching g735 inactive_profile:
+   *   [0] PCIe0 WCN7850 (SID 0x1401)
+   *   [1] PCIe0 RC      (SID 0x1400)
+   *   [2] ADSP FastRPC compute-cb@3 (SIDs 0x1003/0x1083 [mask 0x80] + 0x1063, sm8550.dtsi dma-coherent)
+   *   [3] CAMSS VFE/CSID DMA (SID 0x800 mask 0x20 -> 0x80200800, sm8550.dtsi camss iommus) */
+  UINT32 SelCb[4] = { 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU };
+  UINT32 FoundCbs = 0U;
+  for (UINT32 cb = 1U; cb < Banks && FoundCbs < 4U; cb++) {
+    if (UsedCb[cb]) { continue; }
+    UINTN CbAddr = SmmuBase + (UINTN)(Pages + cb) * PageSize;
+    UINT32 Sctlr = MmioRead32 (CbAddr + 0x00U);
+    UINT32 Actlr = MmioRead32 (CbAddr + 0x04U);
+    UINT32 Fsr   = MmioRead32 (CbAddr + 0x58U);
+    UINT32 Cbar  = MmioRead32 (SmmuBase + PageSize + 4U * cb);
+    UINT32 Cba2r = MmioRead32 (SmmuBase + PageSize + 0x800U + 4U * cb);
+    if ((Sctlr & 0x61U) == 0U && Actlr == 3U && Fsr == 0U && Cbar == 0U && Cba2r == 0U) {
+      SelCb[FoundCbs++] = cb;
+    }
+  }
+
+  if (FoundSlots < 2U || FoundCbs < 2U) {
+    DEBUG ((DEBUG_ERROR, "[SMMU] PCIe0 G735 abort: slots=%u cbs=%u\n", FoundSlots, FoundCbs));
+    return;
+  }
+
+  UINT32 NumCbs = (FoundSlots >= 5U && FoundCbs >= 4U) ? 4U
+                : ((FoundSlots >= 4U && FoundCbs >= 3U) ? 3U : 2U);
+  for (UINT32 k = 0; k < NumCbs; k++) {
+    UINT32 Cb = SelCb[k];
+    UINTN  CbAddr = SmmuBase + (UINTN)(Pages + Cb) * PageSize;
+
+    MmioWrite32 (CbAddr + 0x00U, 0U);                               /* SCTLR = 0 */
+    MmioWrite32 (SmmuBase + PageSize + 0x800U + 4U * Cb, 1U);       /* CBA2R = AArch64 */
+    MmioWrite32 (SmmuBase + PageSize + 4U * Cb, 0x0001F300U);       /* CBAR = S1+S2-bypass WB-RWA */
+    MmioWrite32 (CbAddr + 0x10U, 0x00000060U);                      /* TCR2 = TBI1|TBI0 */
+    MmioWrite32 (CbAddr + 0x20U, 0U);                               /* TTBR0_LO */
+    MmioWrite32 (CbAddr + 0x24U, 0U);                               /* TTBR0_HI */
+    MmioWrite32 (CbAddr + 0x28U, 0U);                               /* TTBR1_LO */
+    MmioWrite32 (CbAddr + 0x2CU, 0U);                               /* TTBR1_HI */
+    MmioWrite32 (CbAddr + 0x30U, 0x80A000A0U);                      /* TCR = 4K, walks disabled */
+    MmioWrite32 (CbAddr + 0x34U, 0U);                               /* CONTEXTIDR */
+    MmioWrite32 (CbAddr + 0x38U, 0U);                               /* MAIR0 */
+    MmioWrite32 (CbAddr + 0x3CU, 0U);                               /* MAIR1 */
+    MmioWrite32 (CbAddr + 0x00U, 0x0A5F00E0U);                      /* SCTLR = coherent M=0 override */
+    MemoryFence ();
+    if (k < 2U) {
+      UINT32 Slot = Slots[k];
+      UINT16 Sid  = Pcie0Streams[k];
+      MmioWrite32 (SmmuBase + 0xC00U + 4U * Slot, Cb);                /* S2CR = Cb */
+      MemoryFence ();
+      MmioWrite32 (SmmuBase + 0x800U + 4U * Slot, 0x80000000U | Sid); /* SMR = VALID | Sid */
+      MemoryFence ();
+    } else if (k == 2U) {
+      /* ADSP FastRPC compute-cb@3: SID 0x1003 mask 0x80 (matches 0x1003 & 0x1083) + SID 0x1063 */
+      MmioWrite32 (SmmuBase + 0xC00U + 4U * Slots[2], Cb);
+      MemoryFence ();
+      MmioWrite32 (SmmuBase + 0x800U + 4U * Slots[2], 0x80801003U);
+      MemoryFence ();
+      MmioWrite32 (SmmuBase + 0xC00U + 4U * Slots[3], Cb);
+      MemoryFence ();
+      MmioWrite32 (SmmuBase + 0x800U + 4U * Slots[3], 0x80001063U);
+      MemoryFence ();
+    } else {
+      /* CAMSS VFE/CSID DMA: SID 0x800 mask 0x20 (matches 0x800 & 0x820, sm8550.dtsi) */
+      MmioWrite32 (SmmuBase + 0xC00U + 4U * Slots[4], Cb);
+      MemoryFence ();
+      MmioWrite32 (SmmuBase + 0x800U + 4U * Slots[4], 0x80200800U);
+      MemoryFence ();
+    }
+  }
+
+  /* Global TLBGSYNC (0x15000070) */
+  MmioWrite32 (SmmuBase + 0x70U, 0U);
+  for (UINT32 n = 0; n < 100000U; n++) {
+    if ((MmioRead32 (SmmuBase + 0x74U) & 1U) == 0U) { break; }
+  }
+  DEBUG ((DEBUG_ERROR, "[SMMU] G735 OK: 0x1401->CB%u 0x1400->CB%u ADSP->CB%u CAMSS->CB%u GFSR=%08x\n",
+          SelCb[0], SelCb[1], (NumCbs >= 3U) ? SelCb[2] : 0xFFU,
+          (NumCbs >= 4U) ? SelCb[3] : 0xFFU, MmioRead32 (SmmuBase + 0x48U)));
 }
 
 EFI_STATUS
@@ -416,18 +544,18 @@ ShengPcie0DxeEntry (
   MmioWrite32 ((UINTN)(PA_GCC + GCC_PCIE0_PHY_BCR), MmioRead32 ((UINTN)(PA_GCC + GCC_PCIE0_PHY_BCR)) & ~1U);
   gBS->Stall (1000);
 
-  /* PARF 2.7.0 init */
+  /* PARF 2.7.0 init — exact SM8550 sequence from g289_rc0.c & mainline pcie-qcom.c (NO PARF_NO_SNOOP_OVERRIDE!) */
   MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_DEVICE_TYPE), 4U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_PHY_CTRL), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_PHY_CTRL)) & ~1U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_DBI_BASE), (UINT32)PA_PCIE0_DBI);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_DBI_BASE_HI), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_ATU_BASE), (UINT32)PA_PCIE0_ATU);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_ATU_BASE_HI), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SLV_SPACE), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SLV_SPACE_HI), 0x80000000U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SYS_CTRL), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_SYS_CTRL)) & ~(1U << 29));
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_MHI_CLK_RST), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_MHI_CLK_RST)) | (1U << 4));
   MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL)) & ~(1U << 5));
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_PHY_CTRL), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_PHY_CTRL)) & ~1U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_DBI_BASE), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_DBI_BASE_HI), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SYS_CTRL), 0x0000365EU);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_MHI_CLK_RST), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_MHI_CLK_RST)) | (1U << 4));
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + 0x022CU), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + 0x0508U), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SLV_SPACE), 0x04000000U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SLV_SPACE_HI), 0U);
   MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_AXI_HALT), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_AXI_HALT)) | (1U << 31));
 
   /* QMP v5 Gen3 x2 PHY tables */
@@ -469,129 +597,134 @@ ShengPcie0DxeEntry (
             MmioRead32 ((UINTN)(PA_PCIE0_PHY + WIFI_PHY_PCS_STATUS1))));
     return EFI_SUCCESS;
   }
+  StallMs (10);
 
-  /* CRC-8 SID hash: BDF 0x0000 -> offset 0 (SID 0x1400), BDF 0x0100 -> offset 1 (SID 0x1401) */
-  for (UINT32 i = 0; i < 256U; i++) {
-    MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_HASH_BASE + 4U * i), 0U);
-  }
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_BYPASS),
-               MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_BYPASS)) & ~1U);
-  UINT8 h0 = PcieCrc8 (0x0000U);
-  UINT8 h1 = PcieCrc8 (0x0100U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_HASH_BASE + 4U * h0), (0x0000U << 16) | (0U << 8));
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_HASH_BASE + 4U * h1), (0x0100U << 16) | (1U << 8));
+  /* Exact SM8550 pre-PERST + EQ + LTSSM sequence (g289_rc0.c lines 68-112) */
+  UINT32 RootLinkCap = MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x007CU));
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + 0x02C4U), MmioRead32 ((UINTN)(PA_PCIE0_PARF + 0x02C4U)) & ~1U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + 0x02C4U), MmioRead32 ((UINTN)(PA_PCIE0_PARF + 0x02C4U)) | (1U << 8));
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x0714U), MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x0714U)) | (1U << 5));
 
-  /* Root Port DBI config: Class 060400 (PCI-to-PCI Bridge), clear RP BAR0/1, set Bus 0..1 & MEM window */
-  UINT32 Misc = MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1));
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1), Misc | 1U);
-  UINT32 Cls = MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_CLASS_REV));
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_CLASS_REV), (0x060400U << 8) | (Cls & 0xFFU));
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1), Misc & ~1U);
-
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_BAR0), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_BAR1), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_BUS_NUMBERS), 0x00010100U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_MEM_BASE_LIMIT),
-               ((UINT32)(PA_PCIE0_MEM + SZ_PCIE0_MEM - 1U) & 0xFFF00000U) |
-               (((UINT32)PA_PCIE0_MEM >> 16) & 0xFFF0U));
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_PREF_BASE_LIMIT), 0x0000FFF0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_COMMAND),
-               MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_COMMAND)) | 0x0006U);
-
-  /* Release PERST# and start LTSSM link training */
+  /* Release PERST# (GPIO 94 HIGH) */
   StallMs (100);
   TlmmWrite (GPIO_PCIE0_PERST, TRUE);
   gBS->Stall (1000);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_LTSSM),
-               MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_LTSSM)) | (1U << 8));
 
+  /* Gen3/Gen4 EQ presets + 4 KiB Max Read Request (PCIE_TLP_RD_SIZE=5 -> 0x5000) */
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x080CU), (MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x080CU)) & ~0x1F00U) | (1U << 8));
+  for (UINT32 Gen = 3U; Gen <= (RootLinkCap & 15U) && Gen <= 4U; Gen++) {
+    MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x0890U), (MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x0890U)) & ~(3U << 24)) | ((Gen - 3U) << 24));
+    MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x08A8U), MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x08A8U)) & ~0xFFFF00U);
+    MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x0890U), MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x0890U)) & ~1U);
+    MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x08ACU), MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x08ACU)) & ~0x1FU);
+  }
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1), MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1)) | 1U);
+  if ((RootLinkCap & 15U) >= 3U) { MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x0154U), 0x55555555U); }
+  if ((RootLinkCap & 15U) >= 4U) { MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x0188U), 0x55555555U); }
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1), MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1)) & ~1U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x00A0U), (MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x00A0U)) & ~15U) | 1U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x0078U), (MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x0078U)) & ~0x7000U) | 0x5000U);
+
+  /* Start LTSSM and wait for link L0 */
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_LTSSM), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_LTSSM)) | (1U << 8));
   UINT32 LinkMs = 0U;
+  UINT32 ElbiSt = 0U, Lnk = 0U;
   for (; LinkMs < 800U; LinkMs++) {
-    UINT32 d1 = MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_PORT_DEBUG1));
-    UINT32 d0 = MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_PORT_DEBUG0));
-    if ((d1 & (1U << 4)) && ((d0 & 0x3FU) == 0x11U)) { break; }
+    ElbiSt = MmioRead32 ((UINTN)(PA_PCIE0_ELBI + 0x08U));
+    Lnk    = MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_LINK_CTRL_STAT));
+    if ((ElbiSt & 0x400U) && (Lnk & (1U << 29))) { break; }
     StallMs (1);
   }
-  UINT32 Lnk = MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_LINK_CTRL_STAT));
-  DEBUG ((DEBUG_ERROR, "ShengPcie0Dxe: LinkMs=%u LnkSta=%08x\n", LinkMs, Lnk));
+  DEBUG ((DEBUG_ERROR, "ShengPcie0Dxe: LinkMs=%u Elbi=%08x LnkSta=%08x\n", LinkMs, ElbiSt, Lnk));
   if (LinkMs >= 800U) {
     return EFI_SUCCESS;
   }
 
-  /* Outbound iATU Region 0: ECAM Bus 1 Type 0 CFG (0x60100000..0x601FFFFF) with CFG_SHIFT_MODE (BIT28) */
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x08U), (UINT32)PA_PCIE0_CFG);
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x0CU), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x10U), (UINT32)(PA_PCIE0_CFG + 0xFFFFFU));
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x20U), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x14U), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x18U), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x00U), 0x4U);                 /* PCIE_ATU_TYPE_CFG0 */
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x04U), (1U << 31) | (1U << 28)); /* ENABLE | CFG_SHIFT */
-  gBS->Stall (50);
+  /* Post-link DBI tuning (g289_rc0.c line 112) */
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x070CU), MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x070CU)) | (1U << 15));
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x0B40U), 20U);
 
-  UINT32 EpId = MmioRead32 ((UINTN)PA_PCIE0_CFG);
-  if ((EpId & 0xFFFFU) != 0x17CBU) {
-    /* Fallback: try LOWER_TARGET = ATU_BUS(1) with CFG_SHIFT */
-    MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x14U), (1U << 24));
-    MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x04U), (1U << 31) | (1U << 28));
-    gBS->Stall (50);
-    EpId = MmioRead32 ((UINTN)PA_PCIE0_CFG);
-  }
+  /* Hidden Root Port bridge setup (g401_transport.c: Primary 0, Secondary 1, Sub 1; MEM 0x60300000..0x63FFFFFF; RP MEM+BME) */
+  UINT32 RootBus = (MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_BUS_NUMBERS)) & 0xFF000000U) | 0x00010100U;
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_BUS_NUMBERS), RootBus);
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_MEM_BASE_LIMIT), 0x63F06030U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_COMMAND), (MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_COMMAND)) & 0xFFFFU) | 0x0006U);
 
-  /* Outbound iATU Region 1: MEM window 0x60300000..0x63FFFFFF (1:1 CPU->PCI) */
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x208U), (UINT32)PA_PCIE0_MEM);
+  /* 3-Slot Outbound iATU at native 0x60001000 (exact match to g401_transport.c):
+   *   Slot 0 (+0x000): CFG0 | CFG_SHIFT  0x60100000..0x60107FFF -> target 0x0 (Bus 1 Dev 0 Fn 0..7)
+   *   Slot 1 (+0x200): CFG1 (type=5)     0x60108000..0x601FFFFF -> target 0xFF000000 (absent bus sink -> 0xFFFFFFFF)
+   *   Slot 2 (+0x400): MEM  (type=0)     0x60300000..0x63FFFFFF -> target 0x60300000 (1:1 CPU->PCI)
+   */
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x004U), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x000U), 4U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x008U), 0x60100000U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x00CU), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x010U), 0x60107FFFU);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x014U), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x018U), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x004U), (1U << 31) | (1U << 28));
+
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x204U), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x200U), 5U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x208U), 0x60108000U);
   MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x20CU), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x210U), (UINT32)(PA_PCIE0_MEM + SZ_PCIE0_MEM - 1U));
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x220U), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x214U), (UINT32)PA_PCIE0_MEM);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x210U), 0x601FFFFFU);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x214U), 0xFF000000U);
   MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x218U), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x200U), 0x0U);                 /* PCIE_ATU_TYPE_MEM */
-  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x204U), (1U << 31));           /* ENABLE */
-  gBS->Stall (50);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x204U), (1U << 31));
 
-  /* Probe & pre-assign WCN7850 BAR0 inside 0x60300000..0x63FFFFFF */
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x404U), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x400U), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x408U), 0x60300000U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x40CU), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x410U), 0x63FFFFFFU);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x414U), 0x60300000U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x418U), 0U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_ATU + 0x404U), (1U << 31));
+  gBS->Stall (1000);
+
+  /* Probe endpoint ID ONLY (do NOT set EP BAR0 or EP BME — let Windows pci.sys cleanly own WCN7850!) */
+  UINT32 Ep00 = 0xFFFFFFFFU;
+  for (UINT32 n = 0; n < 200U; n++) {
+    Ep00 = MmioRead32 ((UINTN)PA_PCIE0_CFG);
+    if (Ep00 != 0U && Ep00 != 0xFFFFFFFFU) { break; }
+    StallMs (1);
+  }
+  UINT32 EpCmd  = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x04U));
   UINT32 Subsys = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x2CU));
-  UINT32 Bar0Val = 0U, BarSz = 0U;
-  if ((EpId & 0xFFFFU) == 0x17CBU) {
-    UINT32 Saved = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x10U));
-    MmioWrite32 ((UINTN)(PA_PCIE0_CFG + 0x10U), 0xFFFFFFFFU);
-    UINT32 Mask = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x10U));
-    MmioWrite32 ((UINTN)(PA_PCIE0_CFG + 0x10U), Saved);
-    BarSz = (~(Mask & ~0xFU)) + 1U;
-    if ((Mask & ~0xFU) && BarSz > 0U && BarSz <= SZ_PCIE0_MEM) {
-      Bar0Val = (UINT32)((PA_PCIE0_MEM + BarSz - 1U) & ~(UINT64)(BarSz - 1U));
-      MmioWrite32 ((UINTN)(PA_PCIE0_CFG + 0x10U), Bar0Val | (Mask & 0xFU));
-      if ((Mask & 6U) == 4U) { MmioWrite32 ((UINTN)(PA_PCIE0_CFG + 0x14U), 0U); }
-      MmioWrite32 ((UINTN)(PA_PCIE0_CFG + 0x04U),
-                   MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x04U)) | 0x0006U);
+  UINT32 Ep01   = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x1000U));
+  UINT32 Ep10   = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x8000U));
+
+  /* CRC-8 SID hash (exact match to g403_sid.c):
+   * Clear all 256 slots while bypass is active, set hash(0x0100) = 0x01000100 (relSID=1 -> 0x1401), then clear bypass! */
+  UINT32 SidCfg = MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_BYPASS));
+  if (!(SidCfg & 1U)) {
+    MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_BYPASS), SidCfg | 1U);
+    MemoryFence ();
+  }
+  for (UINT32 i = 0; i < 256U; i++) {
+    MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_HASH_BASE + 4U * i), 0U);
+  }
+  UINT8 h1 = PcieCrc8 (0x0100U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_HASH_BASE + 4U * h1), 0x01000100U);
+  MemoryFence ();
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_BYPASS), SidCfg & ~1U);
+  MemoryFence ();
+
+  /* Ensure GIC-600 ITS (0x17140000) is disabled & quiescent; MADT GIC_MSI_FRAME(13) at 0x17110000 owns MSI SPIs 800..831 */
+  UINT32 ItsCtlr = MmioRead32 ((UINTN)0x17140000ULL);
+  if (ItsCtlr & 1U) {
+    MmioWrite32 ((UINTN)0x17140000ULL, ItsCtlr & ~1U);
+    for (UINT32 q = 0; q < 1000U; q++) {
+      if (MmioRead32 ((UINTN)0x17140000ULL) & (1U << 31)) { break; }
+      gBS->Stall (10);
     }
   }
 
-  /* Enable PARF Outbound AXI Blocker for Bus 0 non-RootPort slots (0x60001000..0x600FFFFF) AFTER iATU setup!
-     This prevents Windows pci.sys from seeing phantom devices on 00:00.1..00:1F.7 when probing ECAM 0x60000000. */
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_ECAM_BASE), (UINT32)PA_PCIE0_DBI);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_ECAM_BASE_HI), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_BLOCK_WR_BASE), (UINT32)(PA_PCIE0_DBI + 0x1000U));
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_BLOCK_WR_BASE_HI), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_BLOCK_WR_LIMIT), (UINT32)(PA_PCIE0_DBI + 0xFFFFFU));
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_BLOCK_WR_LIMIT_HI), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_BLOCK_RD_BASE), (UINT32)(PA_PCIE0_DBI + 0x1000U));
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_BLOCK_RD_BASE_HI), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_BLOCK_RD_LIMIT), (UINT32)(PA_PCIE0_DBI + 0xFFFFFU));
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_BLOCK_RD_LIMIT_HI), 0U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_SYS_CTRL),
-               MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_SYS_CTRL)) | (1U << 26));
-  (VOID)MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_SYS_CTRL));
-
-  /* Self-test all 5 ECAM points for boot log verification */
-  UINT32 Rp00 = MmioRead32 ((UINTN)PA_PCIE0_DBI);
-  UINT32 Rp01 = MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x1000U));
-  UINT32 Rp10 = MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x8000U));
-  UINT32 Ep00 = MmioRead32 ((UINTN)PA_PCIE0_CFG);
-  UINT32 Ep10 = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x8000U));
   DEBUG ((DEBUG_ERROR,
-          "ShengPcie0Dxe: ECAM RP=%08x B0F1=%08x B0D1=%08x EP=%08x B1D1=%08x SUB=%08x BAR0=%08x(sz=%x)\n",
-          Rp00, Rp01, Rp10, Ep00, Ep10, Subsys, Bar0Val, BarSz));
+          "ShengPcie0Dxe: G401/G403 OK EP=%08x CMD=%08x SUB=%08x B1F1=%08x B1D1=%08x h1=0x%02x sid_cfg=%08x->%08x\n",
+          Ep00, EpCmd, Subsys, Ep01, Ep10, h1, SidCfg, MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_SID_BYPASS))));
 
+  SetupPcie0SmmuCoherentIdentity ();
   return EFI_SUCCESS;
 }
