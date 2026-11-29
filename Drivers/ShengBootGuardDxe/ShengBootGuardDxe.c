@@ -14,13 +14,13 @@ STATIC VOID EFIAPI HandOffWatchdog (EFI_EVENT Event, VOID *Context) {
   ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);
 }
 EFI_STATUS EFIAPI ShengBootGuardDxeEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
-  EFI_EVENT ExitEvent;
-  UINT64 Frequency = ShengBootFrequency ();
-  if (Frequency == 0 || ShengWatchdogCall (BR_WDT_STATUS, 0, 0) != 0) return EFI_UNSUPPORTED;
-  Deadline = ShengBootTicks () + Frequency * 180;
-  if (EFI_ERROR (gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, PingWatchdog, NULL, &PingEvent))) return EFI_UNSUPPORTED;
-  if (EFI_ERROR (gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, HandOffWatchdog, NULL, &gEfiEventExitBootServicesGuid, &ExitEvent))) return EFI_UNSUPPORTED;
-  ShengWatchdogCall (BR_WDT_PING, 0, 0);
-  gBS->SetTimer (PingEvent, TimerPeriodic, 20000000);
+  (VOID)ImageHandle;
+  (VOID)SystemTable;
+  (VOID)PingEvent;
+  (VOID)Deadline;
+  (VOID)PingWatchdog;
+  (VOID)HandOffWatchdog;
+  /* Leave Gunyah WDT untouched (same as mainline Linux): calling BR_WDT_CONTROL(2)
+   * when WDT is not enabled causes a ~46s reset on sheng. */
   return EFI_SUCCESS;
 }

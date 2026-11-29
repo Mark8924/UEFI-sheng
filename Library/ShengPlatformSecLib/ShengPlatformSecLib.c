@@ -205,10 +205,10 @@ PlatformInitialize (VOID)
   } else if (Mark == 0) {
     Mark = -1;
   }
-  /* Test build: set SDAM 0x04 so any reboot/crash returns to fastboot automatically,
-   * but keep TZ WDT disarmed so interactive Windows testing never hits a 30s WDT reset. */
-  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);
-  DEBUG ((DEBUG_ERROR, "Sheng guard (TEST): mark=%d %02x->%02x (WDT disarmed)\n",
+  /* Test build: set SDAM 0x04 so any reboot/crash returns to fastboot automatically.
+   * Do NOT call Gunyah WDT SMC (0x86000005) — ABL leaves WDT off (just like Linux),
+   * whereas calling WDT_CONTROL(2) triggers a ~46s reset on sheng! */
+  DEBUG ((DEBUG_ERROR, "Sheng guard (TEST): mark=%d %02x->%02x (WDT untouched)\n",
           Mark, Before, After));
   if (Mark != 0) {
     ShengWatchdogCall (0x84000009, 0, 0);
@@ -216,9 +216,8 @@ PlatformInitialize (VOID)
   }
 #else
   /* Daily production build (flashed to boot_a): do NOT set SDAM 0x04 bootloader latch
-   * and disarm TZ WDT so Windows Restart cleanly reboots back into Windows 11. */
-  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);
-  DEBUG ((DEBUG_ERROR, "Sheng daily boot: SDAM fastboot latch disabled, WDT disarmed\n"));
+   * and do NOT touch Gunyah WDT SMC so Windows runs indefinitely and restarts cleanly. */
+  DEBUG ((DEBUG_ERROR, "Sheng daily boot: SDAM fastboot latch disabled, WDT untouched\n"));
 #endif
   ShengPrepareMemoryMap ((CONST VOID *)(UINTN)gSecEntryArg0);
   {
