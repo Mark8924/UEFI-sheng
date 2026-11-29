@@ -53,15 +53,18 @@ FD=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
 cp "$FD" /winuefi/out_local/SILICIUM_UEFI.fd
 pack_img "$FD" "UEFI-sheng.img"
 
-# 2. Incremental rebuild Test UEFI-sheng-test.img (SDAM 0x04 latch, WDT disarmed)
+# 2. Incremental rebuild Test UEFI-sheng-test.img (SDAM 0x04 latch + Gunyah WDT guard)
 SEC_C="/work/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c"
+BG_C="/work/Platforms/Xiaomi/shengPkg/Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c"
 { echo "#define SHENG_AUTO_FASTBOOT_REBOOT 1"; cat "$SEC_C"; } > "${SEC_C}.tmp" && mv "${SEC_C}.tmp" "$SEC_C"
+{ echo "#define SHENG_FASTBOOT_TEST_BUILD 1"; cat "$BG_C"; } > "${BG_C}.tmp" && mv "${BG_C}.tmp" "$BG_C"
 python3 ./build_uefi.py -d sheng -r DEBUG
 FD_TEST=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
 cp "$FD_TEST" /winuefi/out_local/SILICIUM_UEFI_TEST.fd
 pack_img "$FD_TEST" "UEFI-sheng-test.img"
-# Restore daily ShengPlatformSecLib.c in /work
+# Restore daily ShengPlatformSecLib.c & ShengBootGuardDxe.c in /work
 cp /winuefi/Library/ShengPlatformSecLib/ShengPlatformSecLib.c "$SEC_C"
+cp /winuefi/Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c "$BG_C"
 
 ls -lh /winuefi/out_local/UEFI-sheng.img /winuefi/out_local/UEFI-sheng-test.img
 echo "LOCAL_UEFI_BOTH_OK"
