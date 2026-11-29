@@ -190,6 +190,7 @@ ShengConfigureSmmuS1Identity (CONST UINT16 *Streams, UINTN Count, UINT32 BankFro
 VOID
 PlatformInitialize (VOID)
 {
+#ifdef SHENG_AUTO_FASTBOOT_REBOOT
   struct br_arbiter Arbiter = {
     (volatile uint32_t *)(UINTN)0xc400000,
     (volatile uint32_t *)(UINTN)0xc42d000, 0
@@ -211,12 +212,18 @@ PlatformInitialize (VOID)
     Set = ShengWatchdogCall (BR_WDT_SET_TIME, BR_WDT_TIMEOUT_MS, BR_WDT_TIMEOUT_MS);
     if (Set == 0) Enable = ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_ENABLE, 0);
   }
-  DEBUG ((DEBUG_ERROR, "Sheng guard: mark=%d %02x->%02x status=%Ld set=%Ld enable=%Ld\n",
+  DEBUG ((DEBUG_ERROR, "Sheng guard (TEST): mark=%d %02x->%02x status=%Ld set=%Ld enable=%Ld\n",
           Mark, Before, After, Status, Set, Enable));
   if (Mark != 0 || Status != 0 || Set != 0 || Enable != 0) {
     ShengWatchdogCall (0x84000009, 0, 0);
     for (;;) __asm__ volatile ("wfe");
   }
+#else
+  /* Daily production build (flashed to boot_a): do NOT set SDAM 0x04 bootloader latch
+   * and disarm TZ WDT so Windows Restart cleanly reboots back into Windows 11. */
+  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);
+  DEBUG ((DEBUG_ERROR, "Sheng daily boot: SDAM fastboot latch disabled, WDT disarmed\n"));
+#endif
   ShengPrepareMemoryMap ((CONST VOID *)(UINTN)gSecEntryArg0);
   {
     EFI_MEMORY_REGION_DESCRIPTOR *Desc = NULL;

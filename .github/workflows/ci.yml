@@ -194,16 +194,10 @@ jobs:
               )
           mml.write_text(mtxt)
 
-          # 5a. Preserve UFS SMMU stream ID 0x0060 (iommus = <0x39 0x60 0x00>) in ShengPlatformSecLib so ArmSmmuDetach
-          # does NOT set UFS SID 0x0060 to FAULT mode (which causes instant SMMU/TZ reset on first UTRLDBR DMA!).
-          for sec_rel in ["Library/ShengPlatformSecLib/ShengPlatformSecLib.c", "Library/PlatformSecLib/PlatformSecLib.c"]:
-              sp = pkg / sec_rel
-              if sp.is_file():
-                  stxt = sp.read_text()
-                  if "0x2C01" in stxt and "0x0060" not in stxt:
-                      stxt = stxt.replace("0x2C01 }", "0x2C01, 0x0060 }")
-                      sp.write_text(stxt)
-                      assert "0x0060" in sp.read_text(), f"Failed to add UFS SID 0x0060 to {sec_rel}"
+          # 5a. Install authoritative Sheng MemoryMapLib, ShengPlatformSecLib (SMMU bypass + daily/test switch), and ShengBootGuardDxe
+          shutil.copy2("winuefi/Library/MemoryMapLib/MemoryMapLib.c", pkg / "Library/MemoryMapLib/MemoryMapLib.c")
+          shutil.copy2("winuefi/Library/ShengPlatformSecLib/ShengPlatformSecLib.c", pkg / "Library/ShengPlatformSecLib/ShengPlatformSecLib.c")
+          shutil.copy2("winuefi/Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c", pkg / "Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c")
 
           # 5a2. On UFS 4.0 already initialized by ABL (SkipLinkStartup=TRUE), a second SetFlag(fDeviceInit) returns
           # OCS=0, QueryResp=0xFF (General Failure). Skip UfsFinishDeviceInitialization when SkipLinkStartup is set!
@@ -277,28 +271,9 @@ jobs:
                   assert "  // Write Debug Message to Frame Buffer" in ftxt, "FrameBufferSerialPortLib hook missing!"
                   fb_ser.write_text(ftxt.replace("  // Write Debug Message to Frame Buffer", mirror, 1))
 
-          # 5a5. Disable hardware WDT on ExitBootServices() in ShengBootGuardDxe so Windows ntoskrnl.exe
-          # is NOT assassinated 30s after the Windows 11 boot logo! (SDAM reboot-reason stays 'bootloader'.)
+          # 5a5. Verify ShengBootGuardDxe disables WDT on ExitBootServices()
           bg_c = pkg / "Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c"
-          if bg_c.is_file():
-              btxt = bg_c.read_text().replace("\r\n", "\n")
-              old_ho = (
-                  "HandOffWatchdog (EFI_EVENT Event, VOID *Context)\n"
-                  "{\n"
-                  "  gBS->SetTimer (PingEvent, TimerCancel, 0);\n"
-                  "  ShengWatchdogCall (BR_WDT_PING, 0, 0);\n"
-                  "}"
-              )
-              new_ho = (
-                  "HandOffWatchdog (EFI_EVENT Event, VOID *Context)\n"
-                  "{\n"
-                  "  gBS->SetTimer (PingEvent, TimerCancel, 0);\n"
-                  "  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);\n"
-                  "}"
-              )
-              if "BR_WDT_DISABLE" not in btxt or old_ho in btxt:
-                  assert old_ho in btxt, "Failed to locate HandOffWatchdog in ShengBootGuardDxe.c!"
-                  bg_c.write_text(btxt.replace(old_ho, new_ho, 1))
+          assert "BR_WDT_DISABLE" in bg_c.read_text(), "ShengBootGuardDxe.c missing BR_WDT_DISABLE!"
 
           # 5a6. Fix KernelErrataPatcherLib MemoryAttribute for Germanium (TransferToKernelOffset=0x80 < ShellCodeSize=0x440,
           # so NewTransferToKernelAddr lands in the PE header page mWinloadBase-0x1000 which is RO+XP!).
@@ -388,18 +363,18 @@ jobs:
           export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
           python3 ./build_uefi.py -d sheng -r DEBUG
 
-      - name: Package BootShim + header_version=0 Android Boot Image (UEFI-sheng.img)
+      - name: Package Daily (UEFI-sheng.img) and Test (UEFI-sheng-test.img) Android Boot Images
         run: |
-          FD=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
-          echo "Built FD=$FD"
           make -C uefi-src/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x00300000
           mkdir -p out_uefi
-          cp "$FD" out_uefi/SILICIUM_UEFI.fd
           cp uefi-src/BootShim/BootShim.bin out_uefi/BootShim.bin
-          cat uefi-src/BootShim/BootShim.bin "$FD" | gzip -9 -c > out_uefi/uefi.fd.gz
-          cat out_uefi/uefi.fd.gz winuefi/Resources/sheng.dtb > out_uefi/uefi_kernel_dtb
-          python3 - << 'PY'
-          import struct, hashlib
+          pack_img() {
+            local fd_path="$1"
+            local out_name="$2"
+            cat uefi-src/BootShim/BootShim.bin "$fd_path" | gzip -9 -c > out_uefi/uefi.fd.gz
+            cat out_uefi/uefi.fd.gz winuefi/Resources/sheng.dtb > out_uefi/uefi_kernel_dtb
+            OUT_IMG="out_uefi/${out_name}" python3 - << 'PY'
+          import os, struct, hashlib
           from pathlib import Path
           k = Path("out_uefi/uefi_kernel_dtb").read_bytes()
           psize = 4096
@@ -415,10 +390,25 @@ jobs:
           struct.pack_into("<8sIIIIIIIIII", hdr, 0,
               b"ANDROID!", len(k), 0x00008000, 0, 0x02000000, 0, 0x00F00000, 0x00000100, psize, 0, 0)
           hdr[576:608] = id_bytes
-          Path("out_uefi/UEFI-sheng.img").write_bytes(bytes(hdr) + pad(k))
-          print("Packaged header_version=0 BootShim+splash UEFI-sheng.img cleanly!")
+          Path(os.environ["OUT_IMG"]).write_bytes(bytes(hdr) + pad(k))
+          print("Packaged", os.environ["OUT_IMG"], "cleanly!")
           PY
-          rm -f out_uefi/uefi.fd.gz out_uefi/uefi_kernel_dtb
+            rm -f out_uefi/uefi.fd.gz out_uefi/uefi_kernel_dtb
+          }
+
+          FD=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
+          echo "Built Daily FD=$FD"
+          cp "$FD" out_uefi/SILICIUM_UEFI.fd
+          pack_img "$FD" "UEFI-sheng.img"
+
+          # Incremental rebuild with SHENG_AUTO_FASTBOOT_REBOOT for temporary fastboot boot testing
+          SEC_C="uefi-src/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c"
+          { echo "#define SHENG_AUTO_FASTBOOT_REBOOT 1"; cat "$SEC_C"; } > "${SEC_C}.tmp" && mv "${SEC_C}.tmp" "$SEC_C"
+          (cd uefi-src && export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- && python3 ./build_uefi.py -d sheng -r DEBUG)
+          FD_TEST=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
+          echo "Built Test FD=$FD_TEST"
+          cp "$FD_TEST" out_uefi/SILICIUM_UEFI_TEST.fd
+          pack_img "$FD_TEST" "UEFI-sheng-test.img"
           ls -lh out_uefi/
 
       - name: Upload ACPI & UEFI artifacts

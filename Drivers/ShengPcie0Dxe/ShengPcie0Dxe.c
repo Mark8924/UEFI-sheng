@@ -544,9 +544,9 @@ ShengPcie0DxeEntry (
   MmioWrite32 ((UINTN)(PA_GCC + GCC_PCIE0_PHY_BCR), MmioRead32 ((UINTN)(PA_GCC + GCC_PCIE0_PHY_BCR)) & ~1U);
   gBS->Stall (1000);
 
-  /* PARF 2.7.0 init — exact SM8550 sequence from g289_rc0.c & mainline pcie-qcom.c (NO PARF_NO_SNOOP_OVERRIDE!) */
+  /* PARF 2.7.0 init — SM8550 sequence; keep REQ_NOT_ENTR_L1 (bit 5) SET so RC never drops into L1/L1SS without a qcom_pcie driver */
   MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_DEVICE_TYPE), 4U);
-  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL)) & ~(1U << 5));
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL)) | (1U << 5));
   MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_PHY_CTRL), MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_PHY_CTRL)) & ~1U);
   MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_DBI_BASE), 0U);
   MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_DBI_BASE_HI), 0U);
@@ -694,6 +694,68 @@ ShengPcie0DxeEntry (
   UINT32 Subsys = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x2CU));
   UINT32 Ep01   = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x1000U));
   UINT32 Ep10   = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x8000U));
+
+  /* Hard-disable ASPM (L0s/L1), CLKPM (CLKREQ#), and L1 PM Substates (L1.1/L1.2) on BOTH RC and WCN7850 EP.
+   * Windows has no qcom_pcie RC driver to coordinate SM8550 PARF/QMP PHY L1SS exit, so entering L1/L1SS
+   * after Wi-Fi connects stalls BAR0 MMIO on the AXI/NoC bus and triggers a hard freeze/watchdog reset. */
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1), MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1)) | 1U);
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + 0x007CU),
+               MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x007CU)) & ~((3U << 10) | (1U << 18)));
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_LINK_CTRL_STAT),
+               (MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_LINK_CTRL_STAT)) & 0xFFFFU) & ~0x0103U);
+  UINT32 RcL1ssCtl = 0U;
+  UINT32 ExtOff = 0x100U;
+  for (UINT32 g = 0; g < 32U && ExtOff >= 0x100U && ExtOff < 0x1000U; g++) {
+    UINT32 Hdr = MmioRead32 ((UINTN)(PA_PCIE0_DBI + ExtOff));
+    if (Hdr == 0U || Hdr == 0xFFFFFFFFU) { break; }
+    if ((Hdr & 0xFFFFU) == 0x001EU) {
+      MmioWrite32 ((UINTN)(PA_PCIE0_DBI + ExtOff + 0x04U),
+                   MmioRead32 ((UINTN)(PA_PCIE0_DBI + ExtOff + 0x04U)) & ~0x1FU);
+      MmioWrite32 ((UINTN)(PA_PCIE0_DBI + ExtOff + 0x08U),
+                   MmioRead32 ((UINTN)(PA_PCIE0_DBI + ExtOff + 0x08U)) & ~0x0FU);
+      RcL1ssCtl = MmioRead32 ((UINTN)(PA_PCIE0_DBI + ExtOff + 0x08U));
+      break;
+    }
+    ExtOff = (Hdr >> 20) & 0xFFCU;
+  }
+  MmioWrite32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1), MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_MISC_CTRL_1)) & ~1U);
+
+  UINT32 EpLnkCtl = 0U;
+  UINT32 EpL1ssCtl = 0U;
+  if (Ep00 != 0U && Ep00 != 0xFFFFFFFFU) {
+    UINT32 Cap = MmioRead32 ((UINTN)(PA_PCIE0_CFG + 0x34U)) & 0xFCU;
+    for (UINT32 g = 0; g < 48U && Cap >= 0x40U && Cap < 0x100U; g++) {
+      UINT32 W = MmioRead32 ((UINTN)(PA_PCIE0_CFG + Cap));
+      if (W == 0U || W == 0xFFFFFFFFU) { break; }
+      if ((W & 0xFFU) == 0x10U) {
+        UINT32 Lc = MmioRead32 ((UINTN)(PA_PCIE0_CFG + Cap + 0x10U));
+        MmioWrite32 ((UINTN)(PA_PCIE0_CFG + Cap + 0x10U), (Lc & 0xFFFFU) & ~0x0103U);
+        EpLnkCtl = MmioRead32 ((UINTN)(PA_PCIE0_CFG + Cap + 0x10U)) & 0xFFFFU;
+        break;
+      }
+      Cap = (W >> 8) & 0xFCU;
+    }
+    ExtOff = 0x100U;
+    for (UINT32 g = 0; g < 32U && ExtOff >= 0x100U && ExtOff < 0x1000U; g++) {
+      UINT32 Hdr = MmioRead32 ((UINTN)(PA_PCIE0_CFG + ExtOff));
+      if (Hdr == 0U || Hdr == 0xFFFFFFFFU) { break; }
+      if ((Hdr & 0xFFFFU) == 0x001EU) {
+        MmioWrite32 ((UINTN)(PA_PCIE0_CFG + ExtOff + 0x08U),
+                     MmioRead32 ((UINTN)(PA_PCIE0_CFG + ExtOff + 0x08U)) & ~0x0FU);
+        EpL1ssCtl = MmioRead32 ((UINTN)(PA_PCIE0_CFG + ExtOff + 0x08U));
+        break;
+      }
+      ExtOff = (Hdr >> 20) & 0xFFCU;
+    }
+  }
+  MmioWrite32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL),
+               MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL)) | (1U << 5));
+  DEBUG ((DEBUG_ERROR,
+          "ShengPcie0Dxe: ASPM/L1SS OFF rcCap=%08x rcCtl=%04x epCtl=%04x rcL1ss=%08x epL1ss=%08x parfPm=%08x\n",
+          MmioRead32 ((UINTN)(PA_PCIE0_DBI + 0x007CU)),
+          MmioRead32 ((UINTN)(PA_PCIE0_DBI + DBI_LINK_CTRL_STAT)) & 0xFFFFU,
+          EpLnkCtl, RcL1ssCtl, EpL1ssCtl,
+          MmioRead32 ((UINTN)(PA_PCIE0_PARF + PARF_PM_CTRL))));
 
   /* CRC-8 SID hash (exact match to g403_sid.c):
    * Clear all 256 slots while bypass is active, set hash(0x0100) = 0x01000100 (relSID=1 -> 0x1401), then clear bypass! */
