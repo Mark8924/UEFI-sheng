@@ -3,24 +3,35 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Guid/EventGroup.h>
 #include "../../Include/ShengBootGuard.h"
-STATIC EFI_EVENT PingEvent;
-STATIC UINT64 Deadline;
-STATIC VOID EFIAPI PingWatchdog (EFI_EVENT Event, VOID *Context) {
-  if (ShengBootTicks () < Deadline) ShengWatchdogCall (BR_WDT_PING, 0, 0);
-  else gBS->SetTimer (PingEvent, TimerCancel, 0);
+
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+STATIC EFI_EVENT mExitBootEvt = NULL;
+
+STATIC VOID EFIAPI OnExitBootServices (EFI_EVENT Event, VOID *Context) {
+  (VOID)Event;
+  (VOID)Context;
+  /* Arm 360s (6-minute) Gunyah hardware watchdog in TEST builds ONLY so any
+   * boot-spinner hang or OS freeze is GUARANTEED to reset straight back to fastboot
+   * (SDAM 0x04 latch is armed in ShengPlatformSecLib). Daily builds remain untouched
+   * (no BR_WDT_DISABLE / BR_WDT_ENABLE calls). */
+  ShengWatchdogCall (BR_WDT_SET_TIME, 355000U, 360000U);
+  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_ENABLE, 0);
+  ShengWatchdogCall (BR_WDT_PING, 0, 0);
 }
-STATIC VOID EFIAPI HandOffWatchdog (EFI_EVENT Event, VOID *Context) {
-  gBS->SetTimer (PingEvent, TimerCancel, 0);
-  ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_DISABLE, 0);
-}
+#endif
+
 EFI_STATUS EFIAPI ShengBootGuardDxeEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   (VOID)ImageHandle;
   (VOID)SystemTable;
-  (VOID)PingEvent;
-  (VOID)Deadline;
-  (VOID)PingWatchdog;
-  (VOID)HandOffWatchdog;
-  /* Leave Gunyah WDT untouched (same as mainline Linux): calling BR_WDT_CONTROL(2)
-   * when WDT is not enabled causes a ~46s reset on sheng. */
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+  (VOID)gBS->CreateEventEx (
+               EVT_NOTIFY_SIGNAL,
+               TPL_CALLBACK,
+               OnExitBootServices,
+               NULL,
+               &gEfiEventExitBootServicesGuid,
+               &mExitBootEvt
+             );
+#endif
   return EFI_SUCCESS;
 }
