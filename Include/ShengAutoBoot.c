@@ -63,6 +63,65 @@ ShengBcbReboot (IN CONST CHAR8 *Command)
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
 
+/* Pre-boot safety net for Windows 11 26H2 partmgr.sys pelba bug:
+ * Repairs any raw 4K-sector UFS LUN whose Primary GPT Header (LBA 1) has
+ * PartitionEntryLBA != 2 while the valid partition array sits at LBA 2. */
+STATIC VOID
+ShengRepairAllUfsGptHeaders (VOID)
+{
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) ||
+      Handles == NULL) {
+    return;
+  }
+  UINT8 *Buf = AllocateZeroPool (6U * 4096U);
+  if (Buf == NULL) {
+    FreePool (Handles);
+    return;
+  }
+  for (UINTN I = 0; I < HandleCount; I++) {
+    EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+        BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+        BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != 4096 ||
+        BlkIo->Media->LastBlock < 32ULL) {
+      continue;
+    }
+    if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 0ULL, 6U * 4096U, Buf))) {
+      continue;
+    }
+    UINT8 *Hdr = Buf + 4096U;
+    if (CompareMem (Hdr, "EFI PART", 8) != 0) {
+      continue;
+    }
+    UINT32 Hsz   = *(UINT32 *)(Hdr + 12);
+    UINT64 Pelba = *(UINT64 *)(Hdr + 72);
+    UINT32 Npe   = *(UINT32 *)(Hdr + 80);
+    UINT32 Pesz  = *(UINT32 *)(Hdr + 84);
+    UINT32 Pecrc = *(UINT32 *)(Hdr + 88);
+    if (Hsz != 92U || Pesz != 128U || Npe == 0U || Npe > 128U || (Npe * Pesz) > 4U * 4096U) {
+      continue;
+    }
+    UINT32 Crc2 = 0;
+    if (Pelba != 2ULL && !EFI_ERROR (gBS->CalculateCrc32 (Buf + 2U * 4096U, Npe * Pesz, &Crc2)) && Crc2 == Pecrc) {
+      *(UINT64 *)(Hdr + 72) = 2ULL;
+      *(UINT32 *)(Hdr + 16) = 0U;
+      UINT32 NewHcrc = 0;
+      if (!EFI_ERROR (gBS->CalculateCrc32 (Hdr, 92U, &NewHcrc))) {
+        *(UINT32 *)(Hdr + 16) = NewHcrc;
+        if (!EFI_ERROR (BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, 4096U, Hdr))) {
+          BlkIo->FlushBlocks (BlkIo);
+          DEBUG ((DEBUG_ERROR, "[GPT-GUARD] UEFI fixed LUN handle[%u] pelba %llu->2 hcrc=0x%08x\n",
+                  (UINT32)I, Pelba, NewHcrc));
+        }
+      }
+    }
+  }
+  FreePool (Buf);
+  FreePool (Handles);
+}
+
 STATIC BOOLEAN
 ShengPollKey (OUT EFI_INPUT_KEY *Key)
 {
@@ -253,6 +312,8 @@ ShengTryBootFromAllFs (VOID)
 
   DEBUG ((DEBUG_ERROR, "[WIN] 2. UFS=%u SCSI=%u BLK=%u FS=%u\n",
           (UINT32)UfsCount, (UINT32)ScsiCount, (UINT32)BlkCount, (UINT32)FsCount));
+
+  ShengRepairAllUfsGptHeaders ();
 
   Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles);
   if (EFI_ERROR (Status) || HandleCount == 0) {
