@@ -1,3 +1,4 @@
+#include <Library/BaseMemoryLib.h>
 #include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
@@ -10,21 +11,54 @@
 #include <Protocol/UfsHostController.h>
 #include "ShengBootGuard.h"
 
-STATIC VOID
-ShengSdamReboot (IN UINT8 Reason)
+/* Write standard Android Bootloader Control Block (BCB) to LUN 0 misc (LBA 1024).
+ * Works safely on HyperOS 1, 2, and 3 without touching PMIC SDAM (which triggers
+ * 9008 EDL on HyperOS 3 if written with 0x04). */
+STATIC EFI_STATUS
+ShengWriteMiscBcb (IN CONST CHAR8 *Command)
 {
-  struct br_arbiter Arbiter = {
-    (volatile uint32_t *)(UINTN)0xc400000,
-    (volatile uint32_t *)(UINTN)0xc42d000, 0
-  };
-  struct br_found Found;
-  if (br_find (&Arbiter, &Found) == 0 && Found.owner == Arbiter.ee) {
-    uint8_t Before = 0;
-    if (br_read8 ((volatile uint32_t *)(UINTN)0xc440000, &Arbiter, Found.apid, BR_REBOOT_CELL, &Before) == 0) {
-      uint8_t Next = (uint8_t)((Before & ~BR_REBOOT_MASK) | ((Reason << BR_REBOOT_SHIFT) & BR_REBOOT_MASK));
-      (VOID)br_write8 ((volatile uint32_t *)(UINTN)0xc500000, Found.apid, BR_REBOOT_CELL, Next);
+  EFI_STATUS  Status;
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR (Status) || Handles == NULL) {
+    return Status;
+  }
+
+  EFI_STATUS WriteStatus = EFI_NOT_FOUND;
+  for (UINTN I = 0; I < HandleCount; I++) {
+    EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+        BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent) {
+      continue;
+    }
+    /* LUN 0 whole-disk handle: raw disk (not logical partition), 4096B blocks, >40 GiB */
+    if (!BlkIo->Media->LogicalPartition &&
+        BlkIo->Media->BlockSize == 4096 &&
+        BlkIo->Media->LastBlock > 10000000ULL) {
+      UINT8 *Buf = AllocateZeroPool (4096);
+      if (Buf != NULL) {
+        UINTN CmdLen = AsciiStrLen (Command);
+        if (CmdLen > 31) CmdLen = 31;
+        CopyMem (Buf, Command, CmdLen);
+        WriteStatus = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1024ULL, 4096, Buf);
+        if (!EFI_ERROR (WriteStatus)) {
+          BlkIo->FlushBlocks (BlkIo);
+        }
+        FreePool (Buf);
+      }
+      break;
     }
   }
+  FreePool (Handles);
+  return WriteStatus;
+}
+
+STATIC VOID
+ShengBcbReboot (IN CONST CHAR8 *Command)
+{
+  (VOID)ShengWriteMiscBcb (Command);
   ShengWatchdogCall (0x84000009ULL, 0, 0); /* PSCI SYSTEM_RESET */
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
@@ -129,9 +163,9 @@ ShengShowBootMenu (IN BOOLEAN HasWin11, IN BOOLEAN HasWinPe)
 
 chosen:
   if (Selected == 1) {
-    ShengSdamReboot (BR_REBOOT_BOOTLOADER);
+    ShengBcbReboot ("bootonce-bootloader");
   } else if (Selected == 2) {
-    ShengSdamReboot (1); /* Recovery */
+    ShengBcbReboot ("boot-recovery");
   } else if (Selected == 3) {
     gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
   }
@@ -256,6 +290,12 @@ ShengTryBootFromAllFs (VOID)
       Status = Root->Open (Root, &File, (CHAR16 *)Paths[P], EFI_FILE_MODE_READ, 0);
       if (!EFI_ERROR (Status)) {
         File->Close (File);
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+        {
+          EFI_STATUS BcbSt = ShengWriteMiscBcb ("bootonce-bootloader");
+          DEBUG ((DEBUG_ERROR, "[WIN] Test build: wrote misc BCB 'bootonce-bootloader' -> %r\n", BcbSt));
+        }
+#endif
         ShengFlushLogs (Root, (UINT32)I, Paths[P], UfsCount, BlkCount);
         Root->Close (Root);
         EFI_DEVICE_PATH_PROTOCOL *DevPath = FileDevicePath (Handles[I], Paths[P]);

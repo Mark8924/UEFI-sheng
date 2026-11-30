@@ -11,7 +11,7 @@ m = re.search(r"python3 - << 'PY'\n(.*?)\n          PY", ci, re.S)
 assert m, "Could not extract patch script from ci.yml"
 code = "\n".join(line[10:] if line.startswith("          ") else line for line in m.group(1).splitlines())
 code = code.replace('"uefi-src/', '"/work/').replace("'uefi-src/", "'/work/").replace('"winuefi/', '"/winuefi/').replace("'winuefi/", "'/winuefi/")
-exec(compile(code, "ci_patch", "exec"), {})
+exec(compile(code, "ci_patch", "exec"), {"re": re})
 PY
 
 pack_img() {
@@ -48,18 +48,19 @@ FD=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
 cp "$FD" /winuefi/out_local/SILICIUM_UEFI.fd
 pack_img "$FD" "UEFI-sheng.img"
 
-# 2. Incremental rebuild Test UEFI-sheng-test.img (SDAM 0x04 latch + Gunyah WDT guard)
-SEC_C="/work/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c"
+# 2. Incremental rebuild Test UEFI-sheng-test.img (misc BCB fastboot latch + Gunyah WDT guard; NO SDAM 0x04!)
 BG_C="/work/Platforms/Xiaomi/shengPkg/Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c"
-{ echo "#define SHENG_AUTO_FASTBOOT_REBOOT 1"; cat "$SEC_C"; } > "${SEC_C}.tmp" && mv "${SEC_C}.tmp" "$SEC_C"
+PBM_C="/work/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c"
+cp "$PBM_C" "${PBM_C}.daily"
 { echo "#define SHENG_FASTBOOT_TEST_BUILD 1"; cat "$BG_C"; } > "${BG_C}.tmp" && mv "${BG_C}.tmp" "$BG_C"
+{ echo "#define SHENG_FASTBOOT_TEST_BUILD 1"; cat "$PBM_C"; } > "${PBM_C}.tmp" && mv "${PBM_C}.tmp" "$PBM_C"
 python3 ./build_uefi.py -d sheng -r DEBUG
 FD_TEST=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
 cp "$FD_TEST" /winuefi/out_local/SILICIUM_UEFI_TEST.fd
 pack_img "$FD_TEST" "UEFI-sheng-test.img"
-# Restore daily ShengPlatformSecLib.c & ShengBootGuardDxe.c in /work
-cp /winuefi/Library/ShengPlatformSecLib/ShengPlatformSecLib.c "$SEC_C"
+# Restore daily ShengBootGuardDxe.c & PlatformBootManager.c in /work
 cp /winuefi/Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c "$BG_C"
+mv "${PBM_C}.daily" "$PBM_C"
 
 ls -lh /winuefi/out_local/UEFI-sheng.img /winuefi/out_local/UEFI-sheng-test.img
 echo "LOCAL_UEFI_BOTH_OK"

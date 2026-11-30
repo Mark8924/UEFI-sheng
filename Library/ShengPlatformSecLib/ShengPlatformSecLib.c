@@ -190,35 +190,11 @@ ShengConfigureSmmuS1Identity (CONST UINT16 *Streams, UINTN Count, UINT32 BankFro
 VOID
 PlatformInitialize (VOID)
 {
-#ifdef SHENG_AUTO_FASTBOOT_REBOOT
-  struct br_arbiter Arbiter = {
-    (volatile uint32_t *)(UINTN)0xc400000,
-    (volatile uint32_t *)(UINTN)0xc42d000, 0
-  };
-  struct br_found Found;
-  uint8_t Before = 0xff, After = 0xff;
-  INTN Mark = br_find (&Arbiter, &Found);
-  if (Mark == 0 && Found.owner == Arbiter.ee) {
-    Mark = br_set_bootloader ((volatile uint32_t *)(UINTN)0xc440000,
-                             (volatile uint32_t *)(UINTN)0xc500000,
-                             &Arbiter, Found.apid, &Before, &After);
-  } else if (Mark == 0) {
-    Mark = -1;
-  }
-  /* Test build: set SDAM 0x04 so any reboot/crash returns to fastboot automatically.
-   * Do NOT call Gunyah WDT SMC (0x86000005) — ABL leaves WDT off (just like Linux),
-   * whereas calling WDT_CONTROL(2) triggers a ~46s reset on sheng! */
-  DEBUG ((DEBUG_ERROR, "Sheng guard (TEST): mark=%d %02x->%02x (WDT untouched)\n",
-          Mark, Before, After));
-  if (Mark != 0) {
-    ShengWatchdogCall (0x84000009, 0, 0);
-    for (;;) __asm__ volatile ("wfe");
-  }
-#else
-  /* Daily production build (flashed to boot_a): do NOT set SDAM 0x04 bootloader latch
-   * and do NOT touch Gunyah WDT SMC so Windows runs indefinitely and restarts cleanly. */
-  DEBUG ((DEBUG_ERROR, "Sheng daily boot: SDAM fastboot latch disabled, WDT untouched\n"));
-#endif
+  /* Never write PMIC SDAM 0x7148 = 0x04 here: on HyperOS 3 (OS3.x) XBL treats
+   * SDAM 0x04 as EDL (9008) instead of Fastboot! Test builds use Android misc
+   * BCB ("bootonce-bootloader") in ShengAutoBoot.c instead, which works safely
+   * across HyperOS 1, 2, and 3 without ever entering 9008. */
+  DEBUG ((DEBUG_ERROR, "Sheng boot: SDAM 0x04 latch disabled (HyperOS 1/2/3 safe), WDT untouched\n"));
   ShengPrepareMemoryMap ((CONST VOID *)(UINTN)gSecEntryArg0);
   {
     EFI_MEMORY_REGION_DESCRIPTOR *Desc = NULL;
