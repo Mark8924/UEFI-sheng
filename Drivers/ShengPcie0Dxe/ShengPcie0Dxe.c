@@ -471,6 +471,84 @@ SetupPcie0SmmuCoherentIdentity (VOID)
           (NumCbs >= 4U) ? SelCb[3] : 0xFFU, MmioRead32 (SmmuBase + 0x48U)));
 }
 
+/* Cold-boot USB30_PRIM bring-up:
+ * On `fastboot boot`, Qualcomm ABL's Fastboot already powered on USB30_PRIM GDSC + clocks + PHY.
+ * On `boot_a` cold boot (Fastboot=0), ABL skips Fastboot and leaves GCC_USB30_PRIM collapsed/gated,
+ * causing Windows DSDT URS0 (urssynopsys.sys @ 0x0A600000) to hang the SM8550 NoC during the boot
+ * spinner and trigger a PSHOLD reboot loop. Uncollapse GDSC & enable clocks when off; leave fastboot
+ * state untouched when already ON. Offsets verified from mainline Linux drivers/clk/qcom/gcc-sm8550.c. */
+STATIC VOID
+ShengUsb3ColdBootInit (
+  VOID
+  )
+{
+  UINT32 Gdsc = MmioRead32 ((UINTN)(PA_GCC + 0x39004U));
+  UINT32 Mstr = MmioRead32 ((UINTN)(PA_GCC + 0x39018U));
+
+  if ((Gdsc & (1U << 31)) != 0U && (Mstr & (1U << 31)) == 0U) {
+    DEBUG ((DEBUG_ERROR, "ShengUsb3ColdBoot: already ON (gdsc=%08x mstr=%08x)\n", Gdsc, Mstr));
+    return;
+  }
+
+  /* Ensure USB30_PRIM_BCR reset is deasserted */
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39000U), MmioRead32 ((UINTN)(PA_GCC + 0x39000U)) & ~1U);
+
+  /* Uncollapse usb30_prim_gdsc (0x39004) and wait for PWR_ON (bit 31) */
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39004U), Gdsc & ~1U);
+  for (UINT32 t = 0; t < 500U; t++) {
+    Gdsc = MmioRead32 ((UINTN)(PA_GCC + 0x39004U));
+    if (Gdsc & (1U << 31)) { break; }
+    gBS->Stall (10);
+  }
+
+  /* Configure RCGs:
+   *  - usb30_prim_master_clk_src (0x3902C): GPLL0_OUT_MAIN (src=1) / 3 (hid_div=5) = 200 MHz
+   *  - usb30_prim_mock_utmi_clk_src (0x39044): BI_TCXO (src=0) = 19.2 MHz
+   *  - usb3_prim_phy_aux_clk_src (0x39070): BI_TCXO (src=0) = 19.2 MHz
+   *  - usb3_prim_phy_pipe_clk_src mux (0x3906C): BI_TCXO (2) safe fallback without SS PHY lock */
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39034U), 0U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39038U), 0U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x3903CU), 0U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39030U), (1U << 8) | 5U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x3902CU), MmioRead32 ((UINTN)(PA_GCC + 0x3902CU)) | 1U);
+  for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x3902CU)) & 1U); t++) { gBS->Stall (10); }
+
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39048U), 0U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39044U), MmioRead32 ((UINTN)(PA_GCC + 0x39044U)) | 1U);
+  for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x39044U)) & 1U); t++) { gBS->Stall (10); }
+
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39074U), 0U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x39070U), MmioRead32 ((UINTN)(PA_GCC + 0x39070U)) | 1U);
+  for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x39070U)) & 1U); t++) { gBS->Stall (10); }
+
+  MmioWrite32 ((UINTN)(PA_GCC + 0x3906CU), (MmioRead32 ((UINTN)(PA_GCC + 0x3906CU)) & ~3U) | 2U);
+
+  /* Enable all USB30_PRIM AXI/master/sleep/utmi/phy branch clocks */
+  STATIC CONST UINT32 UsbCbcrs[] = {
+    0x39088U, /* gcc_cfg_noc_usb3_prim_axi_clk */
+    0x3908CU, /* gcc_aggre_usb3_prim_axi_clk */
+    0x39018U, /* gcc_usb30_prim_master_clk */
+    0x39024U, /* gcc_usb30_prim_sleep_clk */
+    0x39028U, /* gcc_usb30_prim_mock_utmi_clk */
+    0x39060U, /* gcc_usb3_prim_phy_aux_clk */
+    0x39064U, /* gcc_usb3_prim_phy_com_aux_clk */
+    0x39068U  /* gcc_usb3_prim_phy_pipe_clk */
+  };
+  for (UINTN i = 0; i < ARRAY_SIZE (UsbCbcrs); i++) {
+    MmioWrite32 ((UINTN)(PA_GCC + UsbCbcrs[i]), MmioRead32 ((UINTN)(PA_GCC + UsbCbcrs[i])) | 1U);
+  }
+  for (UINT32 t = 0; t < 500U; t++) {
+    Mstr = MmioRead32 ((UINTN)(PA_GCC + 0x39018U));
+    if ((Mstr & (1U << 31)) == 0U) { break; }
+    gBS->Stall (10);
+  }
+  UINT32 SnpsId = 0U;
+  if ((Gdsc & (1U << 31)) != 0U && (Mstr & (1U << 31)) == 0U) {
+    SnpsId = MmioRead32 ((UINTN)0x0A60C120ULL);
+  }
+  DEBUG ((DEBUG_ERROR, "ShengUsb3ColdBoot: brought up gdsc=%08x mstr=%08x snpsid=%08x\n", Gdsc, Mstr, SnpsId));
+}
+
 EFI_STATUS
 EFIAPI
 ShengPcie0DxeEntry (
@@ -481,6 +559,7 @@ ShengPcie0DxeEntry (
   DEBUG ((DEBUG_ERROR, "ShengPcie0Dxe: Bringing up SM8550 PCIe0 RC + WCN7850 ECAM\n"));
 
   EnableSleepClkAndRails ();
+  ShengUsb3ColdBootInit ();
 
   /* TLMM: PERST# low, CLKREQ# fn1, power-cycle WLAN_EN (GPIO 80) for clean cold-reset PBL state */
   TlmmWrite (GPIO_PCIE0_PERST, FALSE);
