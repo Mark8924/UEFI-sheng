@@ -65,8 +65,9 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
   // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
   {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  // Cap strictly below live /proc/iomem reserved 0x9C5840000..0x9FFFFFFFF (not listed in /reserved-memory!).
-  {"DRAM bank 1 high", 0x8C0000000, 0x100000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // Full five-GiB extent for static 8 GiB fallback (0x8C0000000..0xA00000000); dynamic FDT path
+  // extends automatically to full 12 GiB (0xB00000000) and 16 GiB (0xC00000000) SKUs.
+  {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"GCC", 0x00100000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
@@ -266,22 +267,19 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   for (UINTN I = 0; I < ReservedCount; I++) {
     if (!ShengCut (Free, &FreeCount, Reserved[I])) { return; }
   }
-  // Keep ADSP fixed DMA buffers AND all live /proc/iomem reserved regions not listed in /reserved-memory
+  // Keep ADSP fixed DMA buffers AND hardware-locked reserved regions not always listed in /reserved-memory
   // strictly out of Free[] so neither static entries nor lines 357..361 can ever hand them to Windows:
-  //   - 0xA8000000..0xB8000000 (contains live reserved aa250000, b7cee000, b7eef000)
-  //   - 0xFB800000..0xFF800000 (64 MiB live reserved fb800000..ff7fffff)
+  //   - 0xA8000000..0xB8000000 (contains ABL/kernel/display reserved regions)
+  //   - 0xF3800000..0xFF800000 (HyperOS 3 Gunyah trust_ui_vm + oem_vm 128 MiB + live reserved fb800000..ff7fffff 64 MiB)
   //   - 0x8BB300000..0x8C0000000 (DxeCore synchronous external abort boundary)
-  //   - Top 1 GiB of high DRAM bank (ABL/TZ carveout at top of RAM on 8GB/12GB/16GB SKUs:
-  //     0x9C0000000..0xA00000000 on 8GB, 0xAC0000000..0xB00000000 on 12GB, 0xBC0000000..0xC00000000 on 16GB)
-  SHENG_RAM_RANGE HighTopCut = (HighBankTop >= 0x900000000ULL)
-    ? (SHENG_RAM_RANGE){HighBankTop - 0x40000000ULL, HighBankTop}
-    : (SHENG_RAM_RANGE){0x9c0000000ULL, 0xa00000000ULL};
+  // High DRAM bank (0x8C0000000..HighBankTop) is given in full across 8GB/12GB/16GB SKUs (Linux's
+  // 0x9C5840000+ /proc/iomem reservation is software CMA/memblock, NOT a TZ hardware lock).
+  (VOID)HighBankTop;
   if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xa8000000ULL, 0xb8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8bb300000ULL, 0x8c0000000ULL}) ||
-      !ShengCut (Free, &FreeCount, HighTopCut) ||
       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
