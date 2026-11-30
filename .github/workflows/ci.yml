@@ -326,11 +326,22 @@ jobs:
           if "DevicePathLib" not in itxt:
               itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n  PrintLib\n  UefiLib\n", 1)
           if "gEfiSimpleFileSystemProtocolGuid" not in itxt:
-              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n"
+              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n"
+          elif "gEfiSimpleTextInProtocolGuid" not in itxt:
+              itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n", 1)
           pbm_inf.write_text(itxt)
+          shutil.copy2(pkg / "Include/ShengBootGuard.h", pbm_dir / "ShengBootGuard.h")
+          shutil.copy2("winuefi/Include/BootResetCore.h", pbm_dir / "BootResetCore.h")
           ctxt = pbm_c.read_text().replace("\r\n", "\n")
-          if "ShengTryBootFromAllFs" not in ctxt:
-              helper = Path("winuefi/Include/ShengAutoBoot.c").read_text()
+          helper = "/* SHENG_AB_START */\n" + Path("winuefi/Include/ShengAutoBoot.c").read_text() + "\n/* SHENG_AB_END */"
+          if "/* SHENG_AB_START */" in ctxt:
+              ctxt = re.sub(r"/\* SHENG_AB_START \*/.*?/\* SHENG_AB_END \*/", lambda _: helper, ctxt, flags=re.S)
+              pbm_c.write_text(ctxt)
+          elif "ShengTryBootFromAllFs" in ctxt:
+              # Upgrade legacy un-marked injection cleanly via git checkout of PlatformBootManager.c
+              import subprocess as _sp
+              _sp.run(["git", "-C", "uefi-src/Silicon/Qualcomm/QcomPkg", "checkout", "--", "Library/PlatformBootManagerLib/PlatformBootManager.c"], check=False)
+              ctxt = pbm_c.read_text().replace("\r\n", "\n")
               ctxt = ctxt.replace(
                   "#include <Library/RfsProtectionLib.h>\n",
                   "#include <Library/RfsProtectionLib.h>\n" + helper + "\n",
@@ -347,7 +358,24 @@ jobs:
                   1,
               )
               pbm_c.write_text(ctxt)
-              assert pbm_c.read_text().count("ShengTryBootFromAllFs") == 3, "Failed to patch PlatformBootManager.c!"
+          else:
+              ctxt = ctxt.replace(
+                  "#include <Library/RfsProtectionLib.h>\n",
+                  "#include <Library/RfsProtectionLib.h>\n" + helper + "\n",
+                  1,
+              )
+              ctxt = ctxt.replace(
+                  "  // Init SD Card\n  gBS->SignalEvent (InitEvent);\n  gBS->CloseEvent  (InitEvent);\n\n  return NULL;",
+                  "  // Init SD Card\n  gBS->SignalEvent (InitEvent);\n  gBS->CloseEvent  (InitEvent);\n\n  ShengTryBootFromAllFs ();\n  return NULL;",
+                  1,
+              )
+              ctxt = ctxt.replace(
+                  "VOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  return;\n}",
+                  "VOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  ShengTryBootFromAllFs ();\n  return;\n}",
+                  1,
+              )
+              pbm_c.write_text(ctxt)
+          assert pbm_c.read_text().count("ShengTryBootFromAllFs") == 3, "Failed to patch PlatformBootManager.c!"
 
           # 6. Install authentic sheng.dtb (with splash_region) for ABL handoff
           dtb_dst = Path("uefi-src/Resources/DTBs")

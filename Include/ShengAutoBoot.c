@@ -6,7 +6,137 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/ScsiPassThruExt.h>
 #include <Protocol/SimpleFileSystem.h>
+#include <Protocol/SimpleTextIn.h>
 #include <Protocol/UfsHostController.h>
+#include "ShengBootGuard.h"
+
+STATIC VOID
+ShengSdamReboot (IN UINT8 Reason)
+{
+  struct br_arbiter Arbiter = {
+    (volatile uint32_t *)(UINTN)0xc400000,
+    (volatile uint32_t *)(UINTN)0xc42d000, 0
+  };
+  struct br_found Found;
+  if (br_find (&Arbiter, &Found) == 0 && Found.owner == Arbiter.ee) {
+    uint8_t Before = 0;
+    if (br_read8 ((volatile uint32_t *)(UINTN)0xc440000, &Arbiter, Found.apid, BR_REBOOT_CELL, &Before) == 0) {
+      uint8_t Next = (uint8_t)((Before & ~BR_REBOOT_MASK) | ((Reason << BR_REBOOT_SHIFT) & BR_REBOOT_MASK));
+      (VOID)br_write8 ((volatile uint32_t *)(UINTN)0xc500000, Found.apid, BR_REBOOT_CELL, Next);
+    }
+  }
+  ShengWatchdogCall (0x84000009ULL, 0, 0); /* PSCI SYSTEM_RESET */
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
+STATIC BOOLEAN
+ShengPollKey (OUT EFI_INPUT_KEY *Key)
+{
+  UINTN HandleCount = 0;
+  EFI_HANDLE *Handles = NULL;
+  if (gST->ConIn != NULL && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, Key))) {
+    return TRUE;
+  }
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &HandleCount, &Handles))) {
+    BOOLEAN Got = FALSE;
+    for (UINTN I = 0; I < HandleCount && !Got; I++) {
+      EFI_SIMPLE_TEXT_INPUT_PROTOCOL *In = NULL;
+      if (!EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleTextInProtocolGuid, (VOID **)&In))) {
+        if (!EFI_ERROR (In->ReadKeyStroke (In, Key))) {
+          Got = TRUE;
+        }
+      }
+    }
+    FreePool (Handles);
+    return Got;
+  }
+  return FALSE;
+}
+
+/* Interactive 5-second Boot Menu: Vol+/Vol- to select, Power to confirm.
+ * Returns 0 = Windows 11, 1 = WinPE Installer (if present), or handles Fastboot/Recovery/PowerOff directly. */
+STATIC UINTN
+ShengShowBootMenu (IN BOOLEAN HasWin11, IN BOOLEAN HasWinPe)
+{
+  /* In automated WinPE-only staging (no Windows 11 installed yet), boot WinPE immediately */
+  if (!HasWin11 && HasWinPe) {
+    return 1;
+  }
+  CONST CHAR16 *Items[4] = {
+    L"Windows 11 ARM64 (Default)",
+    L"Fastboot Mode (Bootloader)",
+    L"Recovery Mode (Android / HyperOS)",
+    L"Power Off"
+  };
+  UINTN Selected = 0;
+  INTN  TimeoutSec = 5;
+  BOOLEAN Countdown = TRUE;
+
+  if (gST->ConOut != NULL) {
+    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+  }
+
+  for (;;) {
+    if (gST->ConOut != NULL) {
+      gST->ConOut->ClearScreen (gST->ConOut);
+      Print (L"\r\n");
+      Print (L"  =====================================================\r\n");
+      Print (L"    WinSheng Boot Manager - Xiaomi Pad 6S Pro (SM8550)\r\n");
+      Print (L"  =====================================================\r\n\r\n");
+      for (UINTN I = 0; I < 4; I++) {
+        if (I == Selected) {
+          gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
+          Print (L"   > %s   \r\n", Items[I]);
+          gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
+        } else {
+          Print (L"     %s\r\n", Items[I]);
+        }
+      }
+      Print (L"\r\n  [Vol+/Vol-] Select   [Power] Confirm\r\n");
+      if (Countdown) {
+        Print (L"  Auto-booting '%s' in %d s...\r\n", Items[Selected], (INT32)TimeoutSec);
+      } else {
+        Print (L"  Countdown paused. Press [Power] to boot '%s'.\r\n", Items[Selected]);
+      }
+    }
+
+    /* Poll keys in 50ms slices for 1 second */
+    BOOLEAN Redraw = FALSE;
+    for (UINTN Slice = 0; Slice < 20; Slice++) {
+      EFI_INPUT_KEY Key;
+      if (ShengPollKey (&Key)) {
+        Countdown = FALSE;
+        if (Key.ScanCode == SCAN_UP) {
+          Selected = (Selected == 0) ? 3 : (Selected - 1);
+          Redraw = TRUE;
+          break;
+        } else if (Key.ScanCode == SCAN_DOWN) {
+          Selected = (Selected + 1) % 4;
+          Redraw = TRUE;
+          break;
+        } else if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Key.UnicodeChar == L'\n') {
+          goto chosen;
+        }
+      }
+      gBS->Stall (50000);
+    }
+    if (Redraw) continue;
+    if (Countdown) {
+      TimeoutSec--;
+      if (TimeoutSec <= 0) break;
+    }
+  }
+
+chosen:
+  if (Selected == 1) {
+    ShengSdamReboot (BR_REBOOT_BOOTLOADER);
+  } else if (Selected == 2) {
+    ShengSdamReboot (1); /* Recovery */
+  } else if (Selected == 3) {
+    gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+  }
+  return 0;
+}
 
 STATIC UINTN
 ShengCountProtocol (IN EFI_GUID *Guid)
@@ -95,6 +225,21 @@ ShengTryBootFromAllFs (VOID)
     DEBUG ((DEBUG_ERROR, "[WIN] ERR: No FAT32 SimpleFS mounted (Status=%r)! Pausing 15s...\n", Status));
     gBS->Stall (15000000);
     return;
+  }
+
+  BOOLEAN HasWin11 = FALSE;
+  BOOLEAN HasWinPe = FALSE;
+  for (UINTN I = 0; I < HandleCount; I++) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+    EFI_FILE_PROTOCOL *Root = NULL, *File = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) continue;
+    if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) continue;
+    if (!EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)Paths[0], EFI_FILE_MODE_READ, 0))) { HasWin11 = TRUE; File->Close (File); }
+    if (!EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)Paths[1], EFI_FILE_MODE_READ, 0))) { HasWinPe = TRUE; File->Close (File); }
+    Root->Close (Root);
+  }
+  if (HasWin11 || HasWinPe) {
+    (VOID)ShengShowBootMenu (HasWin11, HasWinPe);
   }
 
   for (UINTN P = 0; P < ARRAY_SIZE (Paths); P++) {

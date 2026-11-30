@@ -20,24 +20,19 @@ pack_img() {
   cat /work/BootShim/BootShim.bin "$fd_path" | gzip -9 -c > /winuefi/out_local/uefi.fd.gz
   cat /winuefi/out_local/uefi.fd.gz /winuefi/Resources/sheng.dtb > /winuefi/out_local/uefi_kernel_dtb
   OUT_IMG="/winuefi/out_local/${out_name}" python3 - << 'PY'
-import os, struct, hashlib
+import os, struct
 from pathlib import Path
 k = Path("/winuefi/out_local/uefi_kernel_dtb").read_bytes()
 psize = 4096
 def pad(b):
     rem = len(b) % psize
     return b + (b"\x00" * (psize - rem) if rem else b"")
-h = hashlib.sha1()
-h.update(k); h.update(struct.pack("<I", len(k)))
-h.update(b""); h.update(struct.pack("<I", 0))
-h.update(b""); h.update(struct.pack("<I", 0))
-id_bytes = h.digest() + b"\x00" * 12
+# Android Boot Image v4 header (1584 bytes padded to 4096) — required by HyperOS 3 (OS3.0.303.0+) ABL!
 hdr = bytearray(psize)
-struct.pack_into("<8sIIIIIIIIII", hdr, 0,
-    b"ANDROID!", len(k), 0x00008000, 0, 0x02000000, 0, 0x00F00000, 0x00000100, psize, 0, 0)
-hdr[576:608] = id_bytes
+struct.pack_into("<8sIIII", hdr, 0, b"ANDROID!", len(k), 0, 0, 1584)
+struct.pack_into("<I", hdr, 40, 4)  # header_version = 4
 Path(os.environ["OUT_IMG"]).write_bytes(bytes(hdr) + pad(k))
-print("Packaged", os.environ["OUT_IMG"])
+print("Packaged v4", os.environ["OUT_IMG"])
 PY
   rm -f /winuefi/out_local/uefi.fd.gz /winuefi/out_local/uefi_kernel_dtb
 }
