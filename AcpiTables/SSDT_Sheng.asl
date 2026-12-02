@@ -63,7 +63,6 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
                 {
                     0x0000014C,
-                    0x00000073,
                 }
             })
         }
