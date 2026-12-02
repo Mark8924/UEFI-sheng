@@ -53,8 +53,8 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
                     0x00040000,         // Address Length
                     )
                 Memory32Fixed (ReadWrite,
-                    0x0AE00000,         // Address Base
-                    0x00090000,         // Address Length
+                    0x0AE00000,         // Address Base (MDSS + DPU9 + DP0 0xAE90000 + DSI0 0xAE94000)
+                    0x000B0000,         // Address Length
                     )
                 Memory32Fixed (ReadWrite,
                     0x0AF00000,         // Address Base
@@ -124,7 +124,7 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
         {
             Name (_HID, "NANO8030")  // _HID: Hardware ID
             Name (_UID, Zero)  // _UID: Unique ID
-            Name (_S0W, 0x03)  // _S0W: S0 Device Wake State
+            Name (_S0W, 0x04)  // Match TPL0: prevent un-wakeable HID Selective Suspend D3
             Method (_STA, 0, NotSerialized)  // _STA: Status
             {
                 Return (0x0F)
@@ -136,7 +136,7 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
                     0x00884000,         // Address Base
                     0x00004000,         // Address Length
                     )
-                Interrupt (ResourceConsumer, Level, ActiveHigh, SharedAndWake, ,, )
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, )
                 {
                     0x000000F0,
                 }
@@ -368,7 +368,7 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
                 Memory32Fixed (ReadWrite, 0x008C0000, 0x00002000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
                 {
-                    0x00000276,
+                    0x000001ED,         // QUP2 SE6 (UART14) GIC_SPI 461 + 32 = 493 (0x1ED, sm8550.dtsi)
                 }
             })
         }

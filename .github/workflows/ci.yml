@@ -177,12 +177,8 @@ jobs:
               '{"DRAM gap 0xE7CB0000", 0xE7CB0000, 0x13B50000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},\n'
               '  {"Reserved 0xFB800000", 0xFB800000, 0x04000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},',
           )
-          # Cap DRAM bank 1 high to 0x8C0000000..0x9C0000000 (strictly below live /proc/iomem reserved 0x9C5840000..0x9FFFFFFFF!)
-          mtxt = mtxt.replace(
-              '{"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
-              '{"DRAM bank 1 high", 0x8C0000000, 0x100000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
-          )
-          # Unlock full 8 GiB RAM dynamically from live ABL FDT in ShengPrepareMemoryMap (make ShengInitrd optional when ramdisk_size=0!)
+          # Keep full high DRAM bank across 8/12/16/24 GB SKUs (no 1 GiB top cut!)
+          # Unlock full RAM dynamically from live ABL FDT in ShengPrepareMemoryMap (make ShengInitrd optional when ramdisk_size=0!)
           old_initrd_chk = '      FreeCount == 0 || !ShengInitrd (Fdt, &Inputs[0])) { return; }'
           new_initrd_chk = '      FreeCount == 0) { return; }\n  Inputs[0] = (SHENG_RAM_RANGE){0, 0};\n  BOOLEAN HasInitrd = ShengInitrd (Fdt, &Inputs[0]);'
           if old_initrd_chk in mtxt:
@@ -426,9 +422,11 @@ jobs:
           cp "$FD" out_uefi/SILICIUM_UEFI.fd
           pack_img "$FD" "UEFI-sheng.img"
 
-          # Incremental rebuild with SHENG_AUTO_FASTBOOT_REBOOT for temporary fastboot boot testing
-          SEC_C="uefi-src/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c"
-          { echo "#define SHENG_AUTO_FASTBOOT_REBOOT 1"; cat "$SEC_C"; } > "${SEC_C}.tmp" && mv "${SEC_C}.tmp" "$SEC_C"
+          # Incremental rebuild with SHENG_FASTBOOT_TEST_BUILD (single-arm 900s EBS watchdog + immediate fastboot fallback)
+          BG_H1="uefi-src/Platforms/Xiaomi/shengPkg/Include/ShengBootGuard.h"
+          BG_H2="uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/ShengBootGuard.h"
+          { echo "#define SHENG_FASTBOOT_TEST_BUILD 1"; cat "$BG_H1"; } > "${BG_H1}.tmp" && mv "${BG_H1}.tmp" "$BG_H1"
+          cp "$BG_H1" "$BG_H2"
           (cd uefi-src && export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- && python3 ./build_uefi.py -d sheng -r DEBUG)
           FD_TEST=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
           echo "Built Test FD=$FD_TEST"

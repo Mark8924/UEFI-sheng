@@ -65,8 +65,9 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
   // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
   {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  // Cap strictly below live /proc/iomem reserved 0x9C5840000..0x9FFFFFFFF (not listed in /reserved-memory!).
-  {"DRAM bank 1 high", 0x8C0000000, 0x100000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // Full five-GiB extent for static 8 GiB fallback (0x8C0000000..0xA00000000); dynamic FDT path
+  // extends automatically to full 12 GiB (0xB00000000), 16 GiB (0xC00000000), and 24 GiB (0xE00000000) SKUs.
+  {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"GCC", 0x00100000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
@@ -239,7 +240,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
     UINT64 End = Free[I].End;
     if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
           (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return; }
-    if (Base == 0x8c0000000ULL && End >= 0xa00000000ULL) { HasHighBank = TRUE; }
+    if (Base >= 0x880000000ULL && Base <= 0x8c0000000ULL && End >= 0xa00000000ULL) { HasHighBank = TRUE; }
     if (Base >= 0x880000000ULL && End > HighBankTop) { HighBankTop = End; }
     for (UINTN J = 0; J < I; J++) {
       if (Base < Free[J].End && End > Free[J].Base) { return; }
@@ -269,20 +270,18 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   // Keep ADSP fixed DMA buffers AND hardware-locked reserved regions not always listed in /reserved-memory
   // strictly out of Free[] so neither static entries nor lines 357..361 can ever hand them to Windows:
   //   - 0xA8000000..0xB8000000 (contains ABL/kernel/display reserved regions)
-  //   - 0xF3800000..0xFF800000 (HyperOS 3 Gunyah trust_ui_vm + oem_vm 128 MiB + live reserved fb800000..ff7fffff 64 MiB)
+  //   - 0xF3800000..0xFF800000 (HyperOS 3 Gunyah trust_ui_vm + oem_vm 128 MiB + safety margin)
   //   - 0x8BB300000..0x8C0000000 (DxeCore synchronous external abort boundary)
-  //   - Top 1 GiB of high DRAM bank (ABL/TZ carveout at top of RAM on 8GB/12GB/16GB SKUs:
-  //     0x9C0000000..0xA00000000 on 8GB, 0xAC0000000..0xB00000000 on 12GB, 0xBC0000000..0xC00000000 on 16GB).
-  //     Leaving this range exposed caused probabilistic boot-spinner XPU hangs on boot_a cold boots.
-  SHENG_RAM_RANGE HighTopCut = (HighBankTop >= 0x900000000ULL)
-    ? (SHENG_RAM_RANGE){HighBankTop - 0x40000000ULL, HighBankTop}
-    : (SHENG_RAM_RANGE){0x9c0000000ULL, 0xa00000000ULL};
+  // High DRAM bank (0x8C0000000..HighBankTop) is exposed in full across 8/12/16/24 GB SKUs
+  // (~6.9/10.9/14.9/22.9 GiB usable RAM): Linux's top-of-RAM /proc/iomem reservation was proven
+  // via dmesg + debugfs memblock/reserved to be Linux's own software 768 MiB CMA + vmemmap (RSV_KERN),
+  // NOT an ABL/TZ/XPU hardware lock; all real FDT /reserved-memory and /memreserve/ entries are cut above.
+  (VOID)HighBankTop;
   if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xa8000000ULL, 0xb8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8bb300000ULL, 0x8c0000000ULL}) ||
-      !ShengCut (Free, &FreeCount, HighTopCut) ||
       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {

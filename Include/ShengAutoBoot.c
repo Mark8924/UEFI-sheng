@@ -369,6 +369,10 @@ ShengTryBootFromAllFs (VOID)
           DEBUG ((DEBUG_ERROR, "[WIN] 5. Calling StartImage...\n"));
           Status = gBS->StartImage (ImageHandle, NULL, NULL);
           DEBUG ((DEBUG_ERROR, "[WIN] 6. StartImage returned -> %r\n", Status));
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+          DEBUG ((DEBUG_ERROR, "[WIN] Test build: StartImage returned -> immediate reboot to Fastboot!\n"));
+          ShengBcbReboot ("bootonce-bootloader");
+#endif
           gBS->Stall (15000000);
         } else {
           gBS->Stall (15000000);
@@ -382,6 +386,9 @@ ShengTryBootFromAllFs (VOID)
     }
   }
   DEBUG ((DEBUG_ERROR, "[WIN] ERR: Checked %u FS volumes, no Windows EFI found! Pausing 15s...\n", (UINT32)HandleCount));
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+  ShengBcbReboot ("bootonce-bootloader");
+#endif
   gBS->Stall (15000000);
   FreePool (Handles);
 }
