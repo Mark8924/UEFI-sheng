@@ -35,6 +35,7 @@ jobs:
         run: |
           python3 - << 'PY'
           from pathlib import Path
+          import re
           import shutil
 
           pkg = Path("uefi-src/Platforms/Xiaomi/shengPkg")
@@ -247,7 +248,8 @@ jobs:
           )
           ufs_hci.write_text(htxt)
 
-          # 5a4. Mirror FrameBufferSerialPortLib output to 0xA7605000 (32 KiB Log Buffer) flushed to DRAM for 100% unattended capture
+          # 5a4. Mirror FrameBufferSerialPortLib output to 0xA7605000 (32 KiB Log Buffer) flushed to DRAM
+          # AND silence ALL framebuffer debug text so ZERO Mu-Silicium/KEP logs ever draw onto screen or Windows spinner!
           fb_ser = Path("uefi-src/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c")
           if fb_ser.is_file():
               ftxt = fb_ser.read_text().replace("\r\n", "\n")
@@ -260,12 +262,23 @@ jobs:
                   "    for (UINTN k = 0; k < NumberOfBytes; k++) { LogRing[Pos % 0x6FF0U] = Buffer[k]; Pos++; }\n"
                   "    LogHdr[1] = Pos;\n"
                   "    WriteBackDataCacheRange ((VOID *)(UINTN)0xA7605000ULL, 0x7000U);\n"
-                  "  }\n\n"
+                  "  }\n"
+                  "  /* SHENG_SILENT_FB: never draw Mu-Silicium or KernelErrataPatcherLib debug logs onto screen */\n"
+                  "  return NumberOfBytes;\n\n"
                   "  // Write Debug Message to Frame Buffer"
               )
               if "0x474C4853U" not in ftxt:
                   assert "  // Write Debug Message to Frame Buffer" in ftxt, "FrameBufferSerialPortLib hook missing!"
                   fb_ser.write_text(ftxt.replace("  // Write Debug Message to Frame Buffer", mirror, 1))
+              elif "SHENG_SILENT_FB" not in ftxt:
+                  assert "  // Write Debug Message to Frame Buffer" in ftxt, "FrameBufferSerialPortLib hook missing!"
+                  fb_ser.write_text(ftxt.replace(
+                      "  // Write Debug Message to Frame Buffer",
+                      "  /* SHENG_SILENT_FB: never draw Mu-Silicium or KernelErrataPatcherLib debug logs onto screen */\n"
+                      "  return NumberOfBytes;\n\n"
+                      "  // Write Debug Message to Frame Buffer",
+                      1,
+                  ))
 
           # 5a5. Verify ShengBootGuardDxe disables WDT on ExitBootServices()
           bg_c = pkg / "Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c"
@@ -320,14 +333,22 @@ jobs:
           if "MdeModulePkg/MdeModulePkg.dec" not in itxt:
               itxt = itxt.replace("[Packages]\n", "[Packages]\n  MdeModulePkg/MdeModulePkg.dec\n", 1)
           if "DevicePathLib" not in itxt:
-              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n  PrintLib\n  UefiLib\n", 1)
+              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n  PrintLib\n  UefiLib\n  CacheMaintenanceLib\n", 1)
+          elif "CacheMaintenanceLib" not in itxt:
+              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  CacheMaintenanceLib\n", 1)
           if "gEfiSimpleFileSystemProtocolGuid" not in itxt:
-              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n"
-          elif "gEfiSimpleTextInProtocolGuid" not in itxt:
-              itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n", 1)
+              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n"
+          else:
+              if "gEfiSimpleTextInProtocolGuid" not in itxt:
+                  itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n", 1)
+              if "gEfiGraphicsOutputProtocolGuid" not in itxt:
+                  itxt = itxt.replace("gEfiSimpleTextInProtocolGuid\n", "gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n", 1)
           pbm_inf.write_text(itxt)
           shutil.copy2(pkg / "Include/ShengBootGuard.h", pbm_dir / "ShengBootGuard.h")
           shutil.copy2("winuefi/Include/BootResetCore.h", pbm_dir / "BootResetCore.h")
+          shutil.copy2("winuefi/Include/SharkyBootMenuFont.h", pbm_dir / "SharkyBootMenuFont.h")
+          shutil.copy2("winuefi/Include/SharkyBootMenu.h", pbm_dir / "SharkyBootMenu.h")
+          shutil.copy2("winuefi/Include/SharkySlotCore.h", pbm_dir / "SharkySlotCore.h")
           ctxt = pbm_c.read_text().replace("\r\n", "\n")
           helper = "/* SHENG_AB_START */\n" + Path("winuefi/Include/ShengAutoBoot.c").read_text() + "\n/* SHENG_AB_END */"
           if "/* SHENG_AB_START */" in ctxt:

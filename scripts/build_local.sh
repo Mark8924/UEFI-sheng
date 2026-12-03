@@ -41,8 +41,10 @@ export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
 mkdir -p /winuefi/out_local
 make -C /work/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x00300000
 
-# 1. Clean shengPkg objects to prevent stale mtime bugs, then build Daily UEFI-sheng.img
-rm -rf /work/Build/shengPkg/DEBUG_CLANGPDB/AARCH64/shengPkg
+# 1. Clean shengPkg + patched library objects to prevent stale mtime bugs, then build Daily UEFI-sheng.img
+rm -rf /work/Build/shengPkg/DEBUG_CLANGPDB/AARCH64/shengPkg \
+       /work/Build/shengPkg/DEBUG_CLANGPDB/AARCH64/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib \
+       /work/Build/shengPkg/DEBUG_CLANGPDB/AARCH64/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib
 python3 ./build_uefi.py -d sheng -r DEBUG
 FD=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
 cp "$FD" /winuefi/out_local/SILICIUM_UEFI.fd

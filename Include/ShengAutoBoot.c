@@ -1,15 +1,20 @@
 #include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/GraphicsOutput.h>
 #include <Protocol/ScsiPassThruExt.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/SimpleTextIn.h>
 #include <Protocol/UfsHostController.h>
 #include "ShengBootGuard.h"
+#define SHARKY_UEFI_TYPES 1
+#include "SharkyBootMenu.h"
+#include "SharkySlotCore.h"
 
 /* Write standard Android Bootloader Control Block (BCB) to LUN 0 misc (LBA 1024).
  * Works safely on HyperOS 1, 2, and 3 without touching PMIC SDAM (which triggers
@@ -122,6 +127,299 @@ ShengRepairAllUfsGptHeaders (VOID)
   FreePool (Handles);
 }
 
+/* Locate active UEFI Graphics Output Protocol (GOP). */
+STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL *
+ShengLocateGop (VOID)
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = NULL;
+  if (gST != NULL && gST->ConsoleOutHandle != NULL) {
+    if (!EFI_ERROR (gBS->HandleProtocol (gST->ConsoleOutHandle, &gEfiGraphicsOutputProtocolGuid, (VOID **)&Gop)) &&
+        Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL) {
+      return Gop;
+    }
+    Gop = NULL;
+  }
+  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) &&
+      Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL) {
+    return Gop;
+  }
+  return NULL;
+}
+
+/* Completely hide/clear the entire display to pure solid black (0x00000000)
+ * before booting Windows or rebooting to HyperOS. */
+STATIC VOID
+ShengClearScreenToBlack (IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop)
+{
+  if (Gop == NULL) {
+    Gop = ShengLocateGop ();
+  }
+
+  if (Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL) {
+    UINT32 Width  = Gop->Mode->Info->HorizontalResolution;
+    UINT32 Height = Gop->Mode->Info->VerticalResolution;
+    UINT32 Stride = Gop->Mode->Info->PixelsPerScanLine;
+    if (Stride < Width) {
+      Stride = Width;
+    }
+
+    /* 1. Direct framebuffer zero-fill + cache writeback across entire FrameBufferSize */
+    if (Gop->Mode->FrameBufferBase != 0 && Gop->Mode->FrameBufferSize > 0 &&
+        Gop->Mode->Info->PixelFormat != PixelBltOnly) {
+      UINTN ExpectedBytes = (UINTN)Height * (UINTN)Stride * sizeof (UINT32);
+      if (Gop->Mode->FrameBufferSize >= ExpectedBytes && ExpectedBytes > 0) {
+        SHARKY_FB DirectFb;
+        DirectFb.Pixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+        DirectFb.Width  = Width;
+        DirectFb.Height = Height;
+        DirectFb.Stride = Stride;
+        DirectFb.Format = SharkyPixelBgrx;
+        SharkyMenuClearFramebuffer (&DirectFb);
+      } else {
+        ZeroMem ((VOID *)(UINTN)Gop->Mode->FrameBufferBase, (UINTN)Gop->Mode->FrameBufferSize);
+      }
+      WriteBackDataCacheRange ((VOID *)(UINTN)Gop->Mode->FrameBufferBase, (UINTN)Gop->Mode->FrameBufferSize);
+    }
+
+    /* 2. GOP Blt solid black video fill (also covers PixelBltOnly displays) */
+    if (Width > 0 && Height > 0 && Gop->Blt != NULL) {
+      EFI_GRAPHICS_OUTPUT_BLT_PIXEL BlackPixel;
+      ZeroMem (&BlackPixel, sizeof (BlackPixel));
+      (VOID)Gop->Blt (
+                   Gop,
+                   &BlackPixel,
+                   EfiBltVideoFill,
+                   0,
+                   0,
+                   0,
+                   0,
+                   Width,
+                   Height,
+                   0
+                   );
+    }
+  }
+
+  /* 3. Reset UEFI text console state to black */
+  if (gST != NULL && gST->ConOut != NULL) {
+    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+    gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
+    gST->ConOut->ClearScreen (gST->ConOut);
+  }
+}
+
+/* Flush either direct GOP framebuffer region or PixelBltOnly backing buffer to display. */
+STATIC VOID
+ShengPresentMenu (
+  IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
+  IN CONST SHARKY_FB              *Fb,
+  IN BOOLEAN                       UseBltOnly,
+  IN CONST SHARKY_RECT            *DirtyRect OPTIONAL
+  )
+{
+  if (Gop == NULL || Fb == NULL || Fb->Pixels == NULL) {
+    return;
+  }
+  INT32 X0 = 0;
+  INT32 Y0 = 0;
+  INT32 W  = (INT32)Fb->Width;
+  INT32 H  = (INT32)Fb->Height;
+  if (DirtyRect != NULL) {
+    X0 = (DirtyRect->X < 0) ? 0 : DirtyRect->X;
+    Y0 = (DirtyRect->Y < 0) ? 0 : DirtyRect->Y;
+    INT32 X1 = DirtyRect->X + DirtyRect->W;
+    INT32 Y1 = DirtyRect->Y + DirtyRect->H;
+    if (X1 > (INT32)Fb->Width)  { X1 = (INT32)Fb->Width; }
+    if (Y1 > (INT32)Fb->Height) { Y1 = (INT32)Fb->Height; }
+    W = X1 - X0;
+    H = Y1 - Y0;
+    if (W <= 0 || H <= 0) {
+      return;
+    }
+  }
+
+  if (UseBltOnly) {
+    if (Gop->Blt != NULL) {
+      (VOID)Gop->Blt (
+                   Gop,
+                   (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)Fb->Pixels,
+                   EfiBltBufferToVideo,
+                   (UINTN)X0,
+                   (UINTN)Y0,
+                   (UINTN)X0,
+                   (UINTN)Y0,
+                   (UINTN)W,
+                   (UINTN)H,
+                   (UINTN)Fb->Stride * sizeof (UINT32)
+                   );
+    }
+  } else {
+    UINT8 *StartAddr = (UINT8 *)(Fb->Pixels + (UINTN)Y0 * (UINTN)Fb->Stride);
+    UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
+    WriteBackDataCacheRange (StartAddr, FlushBytes);
+  }
+}
+
+/* Reliable HyperOS boot:
+ * 1. Inspect raw 4K-sector UFS LUN GPTs to locate LUN containing boot_a & boot_b.
+ * 2. Read first 4096 bytes of boot_a & boot_b to classify UEFI-sheng vs stock HyperOS.
+ * 3. If active slot is UEFI-sheng and inactive slot is stock HyperOS, atomically switch
+ *    ALL *_a / *_b GPT attributes across all 4K UFS LUNs (updating Primary + Backup GPTs
+ *    and CRC32s, then FlushBlocks). If active slot is already stock HyperOS (e.g.
+ *    `fastboot boot UEFI-sheng.img`), leave GPT untouched.
+ * 4. Clear misc BCB ("") on LUN 0 LBA 1024 and issue PSCI SYSTEM_RESET + EfiResetCold. */
+STATIC VOID
+ShengBootHyperOs (VOID)
+{
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) &&
+      Handles != NULL && HandleCount > 0) {
+    UINTN  EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
+    UINT8 *PrimHdr    = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+    UINT8 *BakHdr     = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+    UINT8 *BootHdrBuf = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+    UINT8 *Entries    = AllocateZeroPool (EntriesBufSz);
+
+    if (PrimHdr != NULL && BakHdr != NULL && BootHdrBuf != NULL && Entries != NULL) {
+      SHARKY_SWITCH_DECISION Decision = SharkySwitchNoAction;
+
+      /* Pass 1: Locate the LUN holding boot_a and boot_b and classify both slots */
+      for (UINTN I = 0; I < HandleCount; I++) {
+        EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+        if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+            BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+            BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+            BlkIo->Media->LastBlock < 32ULL) {
+          continue;
+        }
+        if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+          continue;
+        }
+        UINT32 Hsz = 0, Npe = 0;
+        UINT64 AltLba = 0, Pelba = 0;
+        if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+          continue;
+        }
+        UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+        if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock ||
+            EntryBlocks * SHARKY_GPT_SECTOR_SIZE > EntriesBufSz) {
+          continue;
+        }
+        if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE), Entries))) {
+          continue;
+        }
+        if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+          continue;
+        }
+        SHARKY_GPT_BOOT_INFO BootA, BootB;
+        if (!SharkyFindBootAbEntries (Entries, Npe, &BootA, &BootB)) {
+          continue;
+        }
+        SHARKY_SLOT ActiveSlot = SharkyDetectActiveSlot (BootA.Attributes, BootB.Attributes);
+        SHARKY_BOOTIMG_KIND KindA = SharkyBootImgUnknown;
+        SHARKY_BOOTIMG_KIND KindB = SharkyBootImgUnknown;
+
+        if (BootA.StartLba > 0ULL && BootA.StartLba <= BlkIo->Media->LastBlock &&
+            !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, BootA.StartLba, SHARKY_GPT_SECTOR_SIZE, BootHdrBuf))) {
+          KindA = SharkyClassifyBootHeader (BootHdrBuf);
+        }
+        if (BootB.StartLba > 0ULL && BootB.StartLba <= BlkIo->Media->LastBlock &&
+            !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, BootB.StartLba, SHARKY_GPT_SECTOR_SIZE, BootHdrBuf))) {
+          KindB = SharkyClassifyBootHeader (BootHdrBuf);
+        }
+
+        Decision = SharkyDecideHyperOsSlotSwitch (ActiveSlot, KindA, KindB);
+        DEBUG ((DEBUG_ERROR, "[HYPEROS] LUN[%u] active=%a boot_a=%u boot_b=%u decision=%u\n",
+                (UINT32)I, (ActiveSlot == SharkySlotA) ? "a" : "b", (UINT32)KindA, (UINT32)KindB, (UINT32)Decision));
+        break;
+      }
+
+      /* Pass 2: Switch *_a / *_b slot flags across ALL raw 4K UFS LUNs if needed */
+      if (Decision == SharkySwitchToSlotA || Decision == SharkySwitchToSlotB) {
+        SHARKY_SLOT TargetSlot = (Decision == SharkySwitchToSlotA) ? SharkySlotA : SharkySlotB;
+        for (UINTN I = 0; I < HandleCount; I++) {
+          EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+          if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+              BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+              BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+              BlkIo->Media->LastBlock < 32ULL) {
+            continue;
+          }
+          if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+            continue;
+          }
+          UINT32 Hsz = 0, Npe = 0;
+          UINT64 AltLba = 0, Pelba = 0;
+          if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+            continue;
+          }
+          UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+          UINTN  EntryBytes  = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
+          if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock || EntryBytes > EntriesBufSz) {
+            continue;
+          }
+          if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
+            continue;
+          }
+          if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+            continue;
+          }
+
+          BOOLEAN BakValid = FALSE;
+          UINT64  BakPelba = 0ULL;
+          if (AltLba > Pelba + EntryBlocks && AltLba <= BlkIo->Media->LastBlock &&
+              !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr))) {
+            if (SharkyValidateGptBackup (BakHdr, AltLba, Pelba, EntryBlocks, Npe, &BakPelba)) {
+              BakValid = TRUE;
+            }
+          }
+
+          UINT32 Modified = SharkySwitchGptLunSlotInPlace (
+                              PrimHdr,
+                              Entries,
+                              Npe,
+                              BakValid ? BakHdr : NULL,
+                              TargetSlot
+                              );
+          if (Modified == 0U) {
+            continue;
+          }
+
+          EFI_STATUS St1 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
+          EFI_STATUS St2 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
+          EFI_STATUS St3 = EFI_SUCCESS;
+          EFI_STATUS St4 = EFI_SUCCESS;
+          if (BakValid) {
+            St3 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
+            St4 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
+          }
+          BlkIo->FlushBlocks (BlkIo);
+          DEBUG ((DEBUG_ERROR, "[HYPEROS] LUN[%u] switched %u entries -> slot %a (w=%r/%r/%r/%r)\n",
+                  (UINT32)I, Modified, (TargetSlot == SharkySlotA) ? "a" : "b", St1, St2, St3, St4));
+          (VOID)St1;
+          (VOID)St2;
+          (VOID)St3;
+          (VOID)St4;
+        }
+      }
+    }
+
+    if (PrimHdr != NULL)    { FreePool (PrimHdr); }
+    if (BakHdr != NULL)     { FreePool (BakHdr); }
+    if (BootHdrBuf != NULL) { FreePool (BootHdrBuf); }
+    if (Entries != NULL)    { FreePool (Entries); }
+    FreePool (Handles);
+  }
+
+  /* Clear misc BCB ("") and perform cold PSCI reset into HyperOS */
+  ShengBcbReboot ("");
+  for (;;) {
+    gBS->Stall (1000000);
+  }
+}
+
 STATIC BOOLEAN
 ShengPollKey (OUT EFI_INPUT_KEY *Key)
 {
@@ -146,87 +444,166 @@ ShengPollKey (OUT EFI_INPUT_KEY *Key)
   return FALSE;
 }
 
-/* Interactive 5-second Boot Menu: Vol+/Vol- to select, Power to confirm.
- * Returns 0 = Windows 11, 1 = WinPE Installer (if present), or handles Fastboot/Recovery/PowerOff directly. */
+/* Full-screen GOP 5-second Sharky Boot Menu:
+ *   Strictly 2 items:
+ *     0: Windows (default)
+ *     1: HyperOS
+ *   Vol+/Vol- toggles selection, Power/Enter confirms.
+ *   Completely clears the entire framebuffer to pure black before booting. */
 STATIC UINTN
 ShengShowBootMenu (IN BOOLEAN HasWin11, IN BOOLEAN HasWinPe)
 {
-  /* In automated WinPE-only staging (no Windows 11 installed yet), boot WinPE immediately */
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = ShengLocateGop ();
+
+  /* In automated WinPE-only staging (no Windows 11 installed yet), clear screen & boot WinPE immediately */
   if (!HasWin11 && HasWinPe) {
+    ShengClearScreenToBlack (Gop);
     return 1;
   }
-  CONST CHAR16 *Items[4] = {
-    L"Windows 11 ARM64 (Default)",
-    L"Fastboot Mode (Bootloader)",
-    L"Recovery Mode (Android / HyperOS)",
-    L"Power Off"
-  };
-  UINTN Selected = 0;
-  INTN  TimeoutSec = 5;
-  BOOLEAN Countdown = TRUE;
 
-  if (gST->ConOut != NULL) {
+  if (gST != NULL && gST->ConOut != NULL) {
     gST->ConOut->EnableCursor (gST->ConOut, FALSE);
   }
 
-  for (;;) {
-    if (gST->ConOut != NULL) {
-      gST->ConOut->ClearScreen (gST->ConOut);
-      Print (L"\r\n");
-      Print (L"  =====================================================\r\n");
-      Print (L"    WinSheng Boot Manager - Xiaomi Pad 6S Pro (SM8550)\r\n");
-      Print (L"  =====================================================\r\n\r\n");
-      for (UINTN I = 0; I < 4; I++) {
-        if (I == Selected) {
-          gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
-          Print (L"   > %s   \r\n", Items[I]);
-          gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
-        } else {
-          Print (L"     %s\r\n", Items[I]);
+  /* Drain any stale keystrokes buffered during early firmware init */
+  for (UINTN Drain = 0; Drain < 16; Drain++) {
+    EFI_INPUT_KEY Junk;
+    if (!ShengPollKey (&Junk)) {
+      break;
+    }
+  }
+
+  SHARKY_FB Fb;
+  ZeroMem (&Fb, sizeof (Fb));
+  BOOLEAN UseGop = FALSE;
+  BOOLEAN UseBltOnly = FALSE;
+  UINT32 *BltBuf = NULL;
+
+  if (Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL &&
+      Gop->Mode->Info->HorizontalResolution > 0 && Gop->Mode->Info->VerticalResolution > 0) {
+    UINT32 Width  = Gop->Mode->Info->HorizontalResolution;
+    UINT32 Height = Gop->Mode->Info->VerticalResolution;
+    UINT32 Stride = Gop->Mode->Info->PixelsPerScanLine;
+    if (Stride < Width) {
+      Stride = Width;
+    }
+
+    BOOLEAN DirectOk = FALSE;
+    SHARKY_PIXEL_FORMAT PixFmt = SharkyPixelBgrx;
+    if (Gop->Mode->FrameBufferBase != 0 &&
+        Gop->Mode->FrameBufferSize >= (UINTN)Height * (UINTN)Stride * sizeof (UINT32)) {
+      if (Gop->Mode->Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor) {
+        PixFmt   = SharkyPixelBgrx;
+        DirectOk = TRUE;
+      } else if (Gop->Mode->Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) {
+        PixFmt   = SharkyPixelRgbx;
+        DirectOk = TRUE;
+      } else if (Gop->Mode->Info->PixelFormat == PixelBitMask) {
+        if (Gop->Mode->Info->PixelInformation.RedMask == 0x000000FFU &&
+            Gop->Mode->Info->PixelInformation.GreenMask == 0x0000FF00U &&
+            Gop->Mode->Info->PixelInformation.BlueMask == 0x00FF0000U) {
+          PixFmt   = SharkyPixelRgbx;
+          DirectOk = TRUE;
+        } else if (Gop->Mode->Info->PixelInformation.BlueMask == 0x000000FFU &&
+                   Gop->Mode->Info->PixelInformation.GreenMask == 0x0000FF00U &&
+                   Gop->Mode->Info->PixelInformation.RedMask == 0x00FF0000U) {
+          PixFmt   = SharkyPixelBgrx;
+          DirectOk = TRUE;
         }
-      }
-      Print (L"\r\n  [Vol+/Vol-] Select   [Power] Confirm\r\n");
-      if (Countdown) {
-        Print (L"  Auto-booting '%s' in %d s...\r\n", Items[Selected], (INT32)TimeoutSec);
-      } else {
-        Print (L"  Countdown paused. Press [Power] to boot '%s'.\r\n", Items[Selected]);
       }
     }
 
-    /* Poll keys in 50ms slices for 1 second */
-    BOOLEAN Redraw = FALSE;
-    for (UINTN Slice = 0; Slice < 20; Slice++) {
-      EFI_INPUT_KEY Key;
-      if (ShengPollKey (&Key)) {
-        Countdown = FALSE;
-        if (Key.ScanCode == SCAN_UP) {
-          Selected = (Selected == 0) ? 3 : (Selected - 1);
-          Redraw = TRUE;
-          break;
-        } else if (Key.ScanCode == SCAN_DOWN) {
-          Selected = (Selected + 1) % 4;
-          Redraw = TRUE;
-          break;
-        } else if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Key.UnicodeChar == L'\n') {
-          goto chosen;
+    if (DirectOk) {
+      Fb.Pixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+      Fb.Width  = Width;
+      Fb.Height = Height;
+      Fb.Stride = Stride;
+      Fb.Format = PixFmt;
+      UseGop    = TRUE;
+    } else if (Gop->Blt != NULL) {
+      BltBuf = AllocatePool ((UINTN)Width * (UINTN)Height * sizeof (UINT32));
+      if (BltBuf != NULL) {
+        Fb.Pixels  = BltBuf;
+        Fb.Width   = Width;
+        Fb.Height  = Height;
+        Fb.Stride  = Width;
+        Fb.Format  = SharkyPixelBgrx;
+        UseGop     = TRUE;
+        UseBltOnly = TRUE;
+      }
+    }
+  }
+
+  UINT32  Selected = 0U;          /* 0 = Windows (default), 1 = HyperOS */
+  BOOLEAN Countdown = TRUE;
+  UINT32  ElapsedSlices = 0U;     /* 100 slices * 50ms = 5.0 seconds */
+  CONST UINT32 TotalSlices = 100U;
+  SHARKY_MENU_LAYOUT Layout;
+  ZeroMem (&Layout, sizeof (Layout));
+
+  if (UseGop) {
+    SharkyMenuRenderFull (&Fb, Selected, 1000U, &Layout);
+    ShengPresentMenu (Gop, &Fb, UseBltOnly, NULL);
+  } else if (gST != NULL && gST->ConOut != NULL) {
+    gST->ConOut->ClearScreen (gST->ConOut);
+    Print (L"\r\n  Sharky Boot Menu\r\n\r\n  > Windows\r\n    HyperOS\r\n");
+  }
+
+  for (;;) {
+    EFI_INPUT_KEY Key;
+    if (ShengPollKey (&Key)) {
+      BOOLEAN NeedRedraw = FALSE;
+      if (Countdown) {
+        Countdown  = FALSE;
+        NeedRedraw = TRUE;
+      }
+      if (Key.ScanCode == SCAN_UP || Key.ScanCode == SCAN_DOWN) {
+        Selected   = 1U - Selected;
+        NeedRedraw = TRUE;
+      } else if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Key.UnicodeChar == L'\n') {
+        goto chosen;
+      }
+
+      if (NeedRedraw) {
+        if (UseGop) {
+          SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U);
+          ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
+        } else if (gST != NULL && gST->ConOut != NULL) {
+          gST->ConOut->ClearScreen (gST->ConOut);
+          Print (L"\r\n  Sharky Boot Menu\r\n\r\n  %s Windows\r\n  %s HyperOS\r\n",
+                 (Selected == 0U) ? L">" : L" ",
+                 (Selected == 1U) ? L">" : L" ");
         }
       }
-      gBS->Stall (50000);
     }
-    if (Redraw) continue;
+
+    gBS->Stall (50000); /* 50ms poll slice */
+
     if (Countdown) {
-      TimeoutSec--;
-      if (TimeoutSec <= 0) break;
+      ElapsedSlices++;
+      if (ElapsedSlices >= TotalSlices) {
+        goto chosen;
+      }
+      /* Smoothly update the thin 3px bottom progress hairline every 100ms */
+      if (UseGop && ((ElapsedSlices & 1U) == 0U)) {
+        UINT32 ProgPermille = ((TotalSlices - ElapsedSlices) * 1000U) / TotalSlices;
+        SharkyMenuRenderCards (&Fb, &Layout, Selected, ProgPermille);
+        ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
+      }
     }
   }
 
 chosen:
-  if (Selected == 1) {
-    ShengBcbReboot ("bootonce-bootloader");
-  } else if (Selected == 2) {
-    ShengBcbReboot ("boot-recovery");
-  } else if (Selected == 3) {
-    gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+  if (BltBuf != NULL) {
+    FreePool (BltBuf);
+    BltBuf = NULL;
+  }
+
+  /* Completely wipe entire display to pure black BEFORE booting Windows or HyperOS */
+  ShengClearScreenToBlack (Gop);
+
+  if (Selected == 1U) {
+    ShengBootHyperOs ();
   }
   return 0;
 }
