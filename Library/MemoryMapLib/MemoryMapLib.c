@@ -362,7 +362,7 @@ ShengPrepareMemoryMapFromSmem (VOID)
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD0000000ULL, 0xD0010000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD4D00000ULL, 0xD8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xF3800000ULL, 0x100000000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B9D00000ULL, 0x8C0000000ULL})) {
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B8700000ULL, 0x8C0000000ULL})) {
     return;
   }
   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
@@ -490,7 +490,7 @@ ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8b9d00000ULL, 0x8c0000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B8700000ULL, 0x8c0000000ULL}) ||
       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
