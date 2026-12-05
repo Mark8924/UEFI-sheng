@@ -1,12 +1,24 @@
-# WinUEFI-sheng
+# UEFI-sheng
 
-Mu-Silicium UEFI firmware and SM8550/sheng ACPI tables for booting Windows 11 ARM64
-on Xiaomi Pad 6S Pro (`sheng`, SM8550).
+Mu-Silicium UEFI firmware, **Sharky Boot Menu**, custom DXE drivers, and SM8550/`sheng` ACPI tables for booting Windows 11 26H2 ARM64 on Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550).
 
-- Pairs with `UniXNU/uefi-sheng` (`shengPkg`) + `Project-Silicium/Silicium-ACPI` (`Kailua`)
-- Adds `AcpiTables/SSDT_Sheng.asl` enumerating all modular `sheng` Windows drivers
-- Retains `ShengBootGuardDxe` early-boot watchdog for unattended fastboot recovery
+## Key Components
+
+- **Sharky Boot Menu & Dual-Boot Boot Flow** (`Include/SharkyBootMenu.h`, `Include/SharkyBootMenuFont.h`, `Include/BootResetCore.h`):
+  - Full-screen graphical Windows / HyperOS boot selector with silent Mu-Silicium boot and black framebuffer clear
+  - Automatic refresh of active `boot_a` A/B retry attributes on Windows boot
+- **Custom DXE Drivers** (`Drivers/`):
+  - `ShengUfsHcDxe`: UFS 4.0 host controller bring-up
+  - `ShengPcie0Dxe`: PCIe0 ECAM / WCN7850 link initialization
+  - `ShengBootGuardDxe`: Early-boot watchdog for unattended fastboot recovery
+- **SM8550 / `sheng` ACPI Tables** (`AcpiTables/`):
+  - `SSDT_Sheng.asl` / `.aml`: Enumerates all modular SharkyWoA Windows ARM64 drivers (`GPU0`, `EPSS`, `IRIS`, `WCN7850`, `AUDIO`, `POWER`, `TOUCH`, `KBD`, `SENSORS`, `CAM`, `USB`)
+  - `IORT_Sheng.aml`, `MCFG_Sheng.aml`, `APIC*.aml`, `DSDT_MTP.aml`, `FACP.aml`, `GTDT.aml`, `PPTT.aml`, `SPCR.aml`, `DBG2.aml`, `CSRT.aml`
+
+Part of [`SharkyWoA/SharkyWoA-sheng`](https://github.com/SharkyWoA/SharkyWoA-sheng). Pairs with upstream `Project-Silicium/Mu-Silicium` / `Silicium-ACPI` (`Kailua`).
 
 ## License
 
-This repository is licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [LICENSE](LICENSE) for the full license text.
+This project is free software: you can redistribute it and/or modify it under the terms of the **GNU Affero General Public License** as published by the Free Software Foundation, either **version 3** of the License, or (at your option) any later version (`AGPL-3.0-or-later`).
+
+This program is distributed in the hope that it will be useful, but **WITHOUT ANY WARRANTY**; without even the implied warranty of **MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE**. See the [LICENSE](LICENSE) file for the full GNU Affero General Public License v3.0 text.
