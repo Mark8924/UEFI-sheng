@@ -217,8 +217,206 @@ ShengInitrd (CONST VOID *Fdt, SHENG_RAM_RANGE *Range)
 }
 
 
-VOID
-ShengPrepareMemoryMap (IN CONST VOID *Fdt)
+#define SHENG_SMEM_BASE              0x81D00000ULL
+#define SHENG_SMEM_SIZE              0x00200000U
+#define SHENG_SMEM_PTABLE_TAIL       0x00001000U
+#define SHENG_SMEM_GLOBAL_HOST       0xFFFEU
+#define SHENG_SMEM_PRIVATE_CANARY    0xA5A5U
+#define SHENG_SMEM_ITEM_RAM_PTABLE   402U
+#define SHENG_RAM_PTABLE_MAGIC1      0x9DA5E0A8U
+#define SHENG_RAM_PTABLE_MAGIC2      0xAF9EC4E2U
+#define SHENG_RAM_PART_SDRAM         0x0EU
+#define SHENG_RAM_PART_SYS_MEMORY    1U
+
+STATIC BOOLEAN
+ShengSmemFindItem402 (OUT CONST UINT8 **OutPtr, OUT UINT32 *OutSize)
+{
+  CONST UINT8 *Smem = (CONST UINT8 *)(UINTN)SHENG_SMEM_BASE;
+  UINT32 PtOff = SHENG_SMEM_SIZE - SHENG_SMEM_PTABLE_TAIL;
+
+  /* 1. Search SMEM v12 $TOC -> global $PRT partition (0xFFFE/0xFFFE or 0xFFFF/0xFFFF). */
+  if (Smem[PtOff] == '$' && Smem[PtOff + 1] == 'T' && Smem[PtOff + 2] == 'O' && Smem[PtOff + 3] == 'C') {
+    UINT32 PtNum = ReadUnaligned32 ((CONST UINT32 *)(Smem + PtOff + 8U));
+    UINT32 MaxE  = (SHENG_SMEM_PTABLE_TAIL - 32U) / 48U;
+    if (PtNum > MaxE) { PtNum = MaxE; }
+    for (UINT32 I = 0; I < PtNum; I++) {
+      UINT32 Eo   = PtOff + 32U + I * 48U;
+      UINT32 Poff = ReadUnaligned32 ((CONST UINT32 *)(Smem + Eo + 0U));
+      UINT32 Psz  = ReadUnaligned32 ((CONST UINT32 *)(Smem + Eo + 4U));
+      UINT16 H0   = ReadUnaligned16 ((CONST UINT16 *)(Smem + Eo + 12U));
+      UINT16 H1   = ReadUnaligned16 ((CONST UINT16 *)(Smem + Eo + 14U));
+      UINT32 Cl   = ReadUnaligned32 ((CONST UINT32 *)(Smem + Eo + 16U));
+      if (Poff == 0U || Psz < 64U || Poff + Psz > SHENG_SMEM_SIZE) { continue; }
+      if (!((H0 == SHENG_SMEM_GLOBAL_HOST && H1 == SHENG_SMEM_GLOBAL_HOST) ||
+            (H0 == 0xFFFFU && H1 == 0xFFFFU))) { continue; }
+      if (Smem[Poff] != '$' || Smem[Poff + 1] != 'P' || Smem[Poff + 2] != 'R' || Smem[Poff + 3] != 'T') {
+        continue;
+      }
+      UINT32 Lim = ReadUnaligned32 ((CONST UINT32 *)(Smem + Poff + 12U));
+      if (Lim > Psz) { Lim = Psz; }
+      UINT32 Pos = 32U;
+      for (UINT32 C = 0; C < 512U && Pos + 16U <= Lim; C++) {
+        if (ReadUnaligned16 ((CONST UINT16 *)(Smem + Poff + Pos)) != SHENG_SMEM_PRIVATE_CANARY) { break; }
+        UINT16 It   = ReadUnaligned16 ((CONST UINT16 *)(Smem + Poff + Pos + 2U));
+        UINT32 Esz  = ReadUnaligned32 ((CONST UINT32 *)(Smem + Poff + Pos + 4U));
+        UINT16 PadD = ReadUnaligned16 ((CONST UINT16 *)(Smem + Poff + Pos + 8U));
+        UINT16 PadH = ReadUnaligned16 ((CONST UINT16 *)(Smem + Poff + Pos + 10U));
+        UINT32 Drel = Pos + 16U + (UINT32)PadH;
+        UINT32 Next = Drel + Esz;
+        if (Esz > Psz || Next <= Pos || Next > Lim) { break; }
+        if (It == SHENG_SMEM_ITEM_RAM_PTABLE) {
+          *OutPtr  = Smem + Poff + Drel;
+          *OutSize = (Esz >= PadD) ? (Esz - PadD) : Esz;
+          return TRUE;
+        }
+        Pos = Next;
+      }
+      UINT32 FreeCac = ReadUnaligned32 ((CONST UINT32 *)(Smem + Poff + 16U));
+      UINT32 Cli = (Cl >= 16U && Cl <= 1024U) ? Cl : 32U;
+      UINT32 Hs  = (16U + Cli - 1U) & ~(Cli - 1U);
+      if (FreeCac < Psz && Psz >= Hs && FreeCac >= Lim) {
+        UINT32 Cp = Psz - Hs;
+        for (UINT32 C = 0; C < 512U && Cp > FreeCac; C++) {
+          if (ReadUnaligned16 ((CONST UINT16 *)(Smem + Poff + Cp)) != SHENG_SMEM_PRIVATE_CANARY) { break; }
+          UINT16 It   = ReadUnaligned16 ((CONST UINT16 *)(Smem + Poff + Cp + 2U));
+          UINT32 Esz  = ReadUnaligned32 ((CONST UINT32 *)(Smem + Poff + Cp + 4U));
+          UINT16 PadD = ReadUnaligned16 ((CONST UINT16 *)(Smem + Poff + Cp + 8U));
+          if (Esz == 0U || Esz > Cp || Cp - Esz < FreeCac) { break; }
+          UINT32 Drel = Cp - Esz;
+          if (It == SHENG_SMEM_ITEM_RAM_PTABLE) {
+            *OutPtr  = Smem + Poff + Drel;
+            *OutSize = (Esz >= PadD) ? (Esz - PadD) : Esz;
+            return TRUE;
+          }
+          if (Drel < Hs) { break; }
+          Cp = Drel - Hs;
+        }
+      }
+    }
+  }
+
+  /* 2. Fallback: legacy global SMEM TOC at SMEM_BASE + 0x0D0 + 402 * 16. */
+  UINT32 TocOff = 0x0D0U + SHENG_SMEM_ITEM_RAM_PTABLE * 16U;
+  UINT32 Alloc  = ReadUnaligned32 ((CONST UINT32 *)(Smem + TocOff + 0U));
+  UINT32 Off    = ReadUnaligned32 ((CONST UINT32 *)(Smem + TocOff + 4U));
+  UINT32 Sz     = ReadUnaligned32 ((CONST UINT32 *)(Smem + TocOff + 8U));
+  if (Alloc != 0U && Off != 0U && Sz >= 24U && Off + Sz <= SHENG_SMEM_SIZE) {
+    *OutPtr  = Smem + Off;
+    *OutSize = Sz;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+STATIC VOID
+ShengPrepareMemoryMapFromSmem (VOID)
+{
+  CONST UINT8 *Tbl = NULL;
+  UINT32 TblSz = 0;
+  SHENG_RAM_RANGE Free[SHENG_RANGE_LIMIT];
+  UINTN FreeCount = 0, Count = 0;
+  BOOLEAN HasHighBank = FALSE;
+
+  if (!ShengSmemFindItem402 (&Tbl, &TblSz) || Tbl == NULL || TblSz < 24U) { return; }
+  UINT32 Magic1   = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 0U));
+  UINT32 Magic2   = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 4U));
+  UINT32 Version  = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 8U));
+  UINT32 NumParts = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 16U));
+  if (Magic1 != SHENG_RAM_PTABLE_MAGIC1 || Magic2 != SHENG_RAM_PTABLE_MAGIC2 ||
+      (Version != 1U && Version != 2U) || NumParts == 0U || NumParts > 32U) { return; }
+
+  UINT32 EntrySz = (Version == 2U) ? 72U : 64U;
+  if (24U + NumParts * EntrySz > TblSz) { return; }
+
+  for (UINT32 I = 0; I < NumParts; I++) {
+    CONST UINT8 *E = Tbl + 24U + I * EntrySz;
+    UINT64 Start    = ReadUnaligned64 ((CONST UINT64 *)(E + 16U));
+    UINT64 Size     = ReadUnaligned64 ((CONST UINT64 *)(E + 24U));
+    UINT32 Category = ReadUnaligned32 ((CONST UINT32 *)(E + 36U));
+    UINT32 Type     = ReadUnaligned32 ((CONST UINT32 *)(E + 44U));
+    UINT64 UseLen   = Size;
+    if (Version == 2U) {
+      UINT64 AvailLen = ReadUnaligned64 ((CONST UINT64 *)(E + 64U));
+      if (AvailLen != 0ULL && AvailLen <= Size) { UseLen = AvailLen; }
+    }
+    if (Category != SHENG_RAM_PART_SDRAM || Type != SHENG_RAM_PART_SYS_MEMORY || UseLen == 0ULL) {
+      continue;
+    }
+    if (UseLen > MAX_UINT64 - Start) { return; }
+    UINT64 Base = (Start + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
+    UINT64 End  = (Start + UseLen) & ~SHENG_PAGE_MASK;
+    if (Base >= End) { continue; }
+    if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
+          (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return; }
+    if (Base >= 0x880000000ULL && Base <= 0x8C0000000ULL && End >= 0xA00000000ULL) {
+      HasHighBank = TRUE;
+    }
+    if (FreeCount == SHENG_RANGE_LIMIT) { return; }
+    Free[FreeCount++] = (SHENG_RAM_RANGE){Base, End};
+  }
+  if (!HasHighBank || FreeCount == 0) { return; }
+
+  /* Keep all firmware/ADSP/TZ/Display/UEFI regions (<0xBAB00000) and known hardware-locked
+   * carveouts strictly out of Free[] across 8/12/16/24 GiB SKUs. */
+  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x80000000ULL, 0xBAB00000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD0000000ULL, 0xD0010000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD4D00000ULL, 0xD8000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xF3800000ULL, 0x100000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B9D00000ULL, 0x8C0000000ULL})) {
+    return;
+  }
+  for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
+    EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
+    BOOLEAN ExistingFree = D.MemoryType == Conv && D.ResourceType == SYS_MEM;
+    if (!ExistingFree && D.Length != 0 && D.Length <= MAX_UINT64 - D.Address) {
+      if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){D.Address, D.Address + D.Length})) {
+        return;
+      }
+    }
+  }
+
+  BOOLEAN HasDxeHeap = FALSE;
+  for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
+    EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
+    BOOLEAN ExistingFree = D.MemoryType == Conv && D.ResourceType == SYS_MEM;
+    if (!ExistingFree) {
+      if (!ShengAppend (D, D.Address, D.Address + D.Length, &Count)) { return; }
+      continue;
+    }
+    /* Keep DXE Heap in its original slot so DxeCore loads identically; all other
+     * SMEM-verified DRAM banks are emitted contiguously below without splitting at 8 GiB. */
+    if (AsciiStrCmp (D.Name, "DXE Heap") != 0) {
+      continue;
+    }
+    for (UINTN J = 0; J < FreeCount; J++) {
+      UINT64 Base = MAX (D.Address, Free[J].Base);
+      UINT64 End  = MIN (D.Address + D.Length, Free[J].End);
+      Base = (Base + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
+      End &= ~SHENG_PAGE_MASK;
+      if (Base >= End) { continue; }
+      if (!ShengAppend (D, Base, End, &Count)) { return; }
+      HasDxeHeap = TRUE;
+    }
+  }
+  if (!HasDxeHeap) { return; }
+
+  for (UINTN I = 0; I < Count; I++) {
+    if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){mPrepared[I].Address,
+        mPrepared[I].Address + mPrepared[I].Length})) { return; }
+  }
+  EFI_MEMORY_REGION_DESCRIPTOR SmemRamDesc = {
+    "SMEM RAM", 0, 0, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN
+  };
+  for (UINTN I = 0; I < FreeCount; I++) {
+    UINT64 Base = (Free[I].Base + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
+    UINT64 End  = Free[I].End & ~SHENG_PAGE_MASK;
+    if (!ShengAppend (SmemRamDesc, Base, End, &Count)) { return; }
+  }
+  mPreparedCount = Count;
+}
+
+STATIC VOID
+ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
 {
   SHENG_RAM_RANGE Free[SHENG_RANGE_LIMIT];
   SHENG_RAM_RANGE Reserved[SHENG_RANGE_LIMIT];
@@ -282,7 +480,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
   // strictly out of Free[] so neither static entries nor lines 357..361 can ever hand them to Windows:
   //   - 0xA8000000..0xB8000000 (contains ABL/kernel/display reserved regions)
   //   - 0xF3800000..0xFF800000 (HyperOS 3 Gunyah trust_ui_vm + oem_vm 128 MiB + safety margin)
-  //   - 0x8BB300000..0x8C0000000 (DxeCore synchronous external abort boundary)
+  //   - 0x8B9D00000..0x8C0000000 (covers 12 GiB hole at 0x8B9D00000 and 8 GiB SEA boundary at 0x8BB300000)
   // High DRAM bank (0x8C0000000..HighBankTop) is exposed in full across 8/12/16/24 GB SKUs
   // (~6.9/10.9/14.9/22.9 GiB usable RAM): Linux's top-of-RAM /proc/iomem reservation was proven
   // via dmesg + debugfs memblock/reserved to be Linux's own software 768 MiB CMA + vmemmap (RSV_KERN),
@@ -292,7 +490,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8bb300000ULL, 0x8c0000000ULL}) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8b9d00000ULL, 0x8c0000000ULL}) ||
       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
@@ -380,6 +578,16 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
     if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }
   }
   mPreparedCount = Count;
+}
+
+VOID
+ShengPrepareMemoryMap (IN CONST VOID *Fdt)
+{
+  mPreparedCount = 0;
+  ShengPrepareMemoryMapFromFdt (Fdt);
+  if (mPreparedCount == 0) {
+    ShengPrepareMemoryMapFromSmem ();
+  }
 }
 
 VOID

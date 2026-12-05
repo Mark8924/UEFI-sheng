@@ -207,6 +207,13 @@ PlatformInitialize (VOID)
       }
     }
     DEBUG ((DEBUG_ERROR, "[MEMMAP] entries=%u convMiB=%Lu\n", (UINT32)DescCnt, ConvBytes >> 20));
+    for (UINT8 I = 0; I < DescCnt; I++) {
+      if (Desc[I].MemoryType == Conv && Desc[I].ResourceType == SYS_MEM) {
+        DEBUG ((DEBUG_ERROR, "[MEMMAP]   Conv[%u]: 0x%Lx - 0x%Lx (%Lu MiB) %a\n",
+                (UINT32)I, Desc[I].Address, Desc[I].Address + Desc[I].Length - 1ULL,
+                Desc[I].Length >> 20, Desc[I].Name));
+      }
+    }
   }
   CONST UINT16 SkipStreams[] = {
     0x1C00, 0x1C01, 0x1C03, 0x1C04, 0x2801, 0x2C01, /* MDSS/MDP Display */
