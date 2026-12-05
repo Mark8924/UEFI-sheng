@@ -1,5 +1,8 @@
 # UEFI-sheng
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Mu-Silicium UEFI firmware, **Sharky Boot Menu**, custom DXE drivers, and SM8550/`sheng` ACPI tables for booting Windows 11 26H2 ARM64 on Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550).
 
 ## Key Components
