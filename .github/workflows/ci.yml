@@ -439,9 +439,20 @@ jobs:
           }
 
           FD=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
-          echo "Built Daily FD=$FD"
+          echo "Built Daily 8GB FD=$FD"
           cp "$FD" out_uefi/SILICIUM_UEFI.fd
           pack_img "$FD" "UEFI-sheng.img"
+
+          # Incremental daily rebuild with SHENG_12GB_MEMORY_MAP (12 GiB RAM static fallback)
+          MML_C="uefi-src/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c"
+          cp "$MML_C" "${MML_C}.8gb.bak"
+          { echo "#define SHENG_12GB_MEMORY_MAP 1"; cat "${MML_C}.8gb.bak"; } > "$MML_C"
+          (cd uefi-src && export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- && python3 ./build_uefi.py -d sheng -r DEBUG)
+          FD_12GB=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
+          echo "Built Daily 12GB FD=$FD_12GB"
+          cp "$FD_12GB" out_uefi/SILICIUM_UEFI_12GB.fd
+          pack_img "$FD_12GB" "UEFI-sheng-12gb.img"
+          mv "${MML_C}.8gb.bak" "$MML_C"
 
           # Incremental rebuild with SHENG_FASTBOOT_TEST_BUILD (single-arm 900s EBS watchdog + immediate fastboot fallback)
           BG_H1="uefi-src/Platforms/Xiaomi/shengPkg/Include/ShengBootGuard.h"
