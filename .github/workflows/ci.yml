@@ -248,6 +248,33 @@ jobs:
           )
           ufs_hci.write_text(htxt)
 
+          # 5a3b. Cap ScsiDiskDxe per-command transfer length to 2 MiB (512 x 4K blocks) across all
+          # sync/async Read/Write loops so bootmgfw.efi/bootaa64.efi reading a 600+ MiB boot.wim in
+          # a single ReadBlocks() into >4 GiB RAM never overflows ShengUfsMap's <4 GiB bounce buffer
+          # (EFI_OUT_OF_RESOURCES -> EFI_DEVICE_ERROR -> Windows Boot Manager 0xc0000185!).
+          scsi_disk = Path("uefi-src/Mu_Basecore/MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDisk.c")
+          stxt = scsi_disk.read_text().replace("\r\n", "\n")
+          old_maxblk = (
+              "  if (!ScsiDiskDevice->Cdb16Byte) {\n"
+              "    MaxBlock = 0xFFFF;\n"
+              "  } else {\n"
+              "    MaxBlock = 0xFFFFFFFF;\n"
+              "  }"
+          )
+          new_maxblk = (
+              "  if (!ScsiDiskDevice->Cdb16Byte) {\n"
+              "    MaxBlock = 0xFFFF;\n"
+              "  } else {\n"
+              "    MaxBlock = 0xFFFFFFFF;\n"
+              "  }\n"
+              "  if (BlockSize != 0 && MaxBlock > (0x200000U / BlockSize)) {\n"
+              "    MaxBlock = 0x200000U / BlockSize;\n"
+              "  }"
+          )
+          if "0x200000U / BlockSize" not in stxt:
+              assert stxt.count(old_maxblk) >= 2, f"Expected MaxBlock blocks in ScsiDisk.c, found {stxt.count(old_maxblk)}"
+              scsi_disk.write_text(stxt.replace(old_maxblk, new_maxblk))
+
           # 5a4. Mirror FrameBufferSerialPortLib output to 0xA7605000 (32 KiB Log Buffer) flushed to DRAM
           # AND silence ALL framebuffer debug text so ZERO Mu-Silicium/KEP logs ever draw onto screen or Windows spinner!
           fb_ser = Path("uefi-src/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c")
