@@ -470,4 +470,88 @@ SharkySwitchGptLunSlotInPlace (
   return Modified;
 }
 
+/* Return 1 ONLY when slot A is active, boot_a holds UEFI-sheng (NOT HyperOS),
+ * and boot_a's A/B attributes do not yet have prio=3|active=1|tries=7|ok=1.
+ * Prevents Qualcomm ABL from decrementing tries_remaining to 0 after 7 Windows
+ * reboots (since Windows does not run Android bootctrl markBootSuccessful).
+ * Steady-state boots return 0 so zero UFS writes occur. NEVER touches slot B. */
+static inline sharky_u32
+SharkyShouldRefreshActiveSlotA (
+  SHARKY_SLOT         ActiveSlot,
+  sharky_u64          BootAAttr,
+  SHARKY_BOOTIMG_KIND BootAKind
+  )
+{
+  if (ActiveSlot != SharkySlotA || BootAKind != SharkyBootImgUefi) {
+    return 0u;
+  }
+  return ((BootAAttr & SHARKY_GPT_ATTR_AB_MASK) != SHARKY_GPT_ATTR_TARGET_SLOT) ? 1u : 0u;
+}
+
+/* Refresh ONLY *_a partition attributes to SHARKY_GPT_ATTR_TARGET_SLOT
+ * (prio=3 | active=1 | tries=7 | successful=1 | unbootable=0) on a single LUN,
+ * leaving ALL *_b and non-slotted entries completely untouched.
+ * Returns number of modified entries (0 = already clean -> skip disk write). */
+static inline sharky_u32
+SharkyRefreshSlotAGptLunInPlace (
+  sharky_u8  *PrimHdr,
+  sharky_u8  *Entries,
+  sharky_u32  Npe,
+  sharky_u8  *BakHdr
+  )
+{
+  if (PrimHdr == NULL || Entries == NULL || Npe == 0u || Npe > SHARKY_GPT_MAX_ENTRIES) {
+    return 0u;
+  }
+  sharky_u32 PrimHsz = SharkyReadLe32 (PrimHdr + 12u);
+  if (PrimHsz < 92u || PrimHsz > 512u) {
+    return 0u;
+  }
+
+  sharky_u32 Modified = 0u;
+  for (sharky_u32 i = 0u; i < Npe; i++) {
+    sharky_u8 *E = Entries + (sharky_usize)i * SHARKY_GPT_ENTRY_SIZE;
+    if (SharkyGptEntrySlot (E) != SharkySlotA) {
+      continue;
+    }
+    sharky_u64 Attr = SharkyReadLe64 (E + 48u);
+    if ((Attr & SHARKY_GPT_ATTR_AB_MASK) == SHARKY_GPT_ATTR_TARGET_SLOT) {
+      continue;
+    }
+    Attr = (Attr & ~SHARKY_GPT_ATTR_AB_MASK) | SHARKY_GPT_ATTR_TARGET_SLOT;
+    SharkyWriteLe64 (E + 48u, Attr);
+    Modified++;
+  }
+
+  if (Modified == 0u) {
+    return 0u;
+  }
+
+  sharky_u32 NewPecrc = SharkyCrc32 (Entries, (sharky_usize)Npe * SHARKY_GPT_ENTRY_SIZE);
+  SharkyWriteLe32 (PrimHdr + 88u, NewPecrc);
+  SharkyWriteLe32 (PrimHdr + 16u, 0u);
+  SharkyWriteLe32 (PrimHdr + 16u, SharkyCrc32 (PrimHdr, PrimHsz));
+
+  if (BakHdr != NULL) {
+    static const sharky_u8 Sig[8] = { 'E', 'F', 'I', ' ', 'P', 'A', 'R', 'T' };
+    sharky_u32 SigOk = 1u;
+    for (sharky_u32 i = 0u; i < 8u; i++) {
+      if (BakHdr[i] != Sig[i]) {
+        SigOk = 0u;
+        break;
+      }
+    }
+    sharky_u32 BakHsz  = SharkyReadLe32 (BakHdr + 12u);
+    sharky_u32 BakNpe  = SharkyReadLe32 (BakHdr + 80u);
+    sharky_u32 BakPesz = SharkyReadLe32 (BakHdr + 84u);
+    if (SigOk && BakHsz >= 92u && BakHsz <= 512u && BakNpe == Npe && BakPesz == SHARKY_GPT_ENTRY_SIZE) {
+      SharkyWriteLe32 (BakHdr + 88u, NewPecrc);
+      SharkyWriteLe32 (BakHdr + 16u, 0u);
+      SharkyWriteLe32 (BakHdr + 16u, SharkyCrc32 (BakHdr, BakHsz));
+    }
+  }
+
+  return Modified;
+}
+
 #endif /* SHARKY_SLOT_CORE_H */

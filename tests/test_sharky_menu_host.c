@@ -307,6 +307,42 @@ TestSlotSwitching (void)
   assert (SharkyDetectActiveSlot (BootA.Attributes, BootB.Attributes) == SharkySlotA);
 
   printf ("[PASS] A/B GPT slot switcher (UEFI->HyperOS, fastboot-boot no-op, reverse B->A, Primary+Backup CRC32)\n");
+
+  /* Scenario D: Active boot_a retry-count auto-refresh (tries=2, successful=0 -> tries=7, successful=1) */
+  uint64_t LowTriesAttr = 0x0017000000000000ULL | LowBits; /* prio=3, active=1, tries=2, successful=0 */
+  uint64_t SlotBOrigAttr = 0x007A000000000000ULL | LowBits;
+  SetGptEntry (E4, 0u, "boot_a",        16u, 19u, LowTriesAttr);
+  SetGptEntry (E4, 1u, "boot_b",        20u, 23u, SlotBOrigAttr);
+  SetGptEntry (E4, 2u, "init_boot_a",   24u, 25u, 0x003F000000000000ULL); /* tries=7, ok=0 */
+  SetGptEntry (E4, 3u, "init_boot_b",   26u, 27u, SHARKY_GPT_ATTR_OLD_SLOT);
+  SetGptEntry (E4, 4u, "vendor_boot_a", 28u, 29u, SHARKY_GPT_ATTR_TARGET_SLOT); /* already clean */
+  SetGptEntry (E4, 5u, "vendor_boot_b", 30u, 31u, SHARKY_GPT_ATTR_OLD_SLOT);
+  SetGptEntry (E4, 6u, "abl_a",         32u, 33u, SHARKY_GPT_ATTR_TARGET_SLOT);
+  SetGptEntry (E4, 7u, "abl_b",         34u, 35u, SHARKY_GPT_ATTR_OLD_SLOT);
+  SetGptEntry (E4, 8u, "persist",       36u, 39u, 0x00AA000000000005ULL);
+  BuildSynthGpt (&Lun4, E4, Npe);
+  WriteAndroidV4Header (Lun4.Sectors[16], 1750000u, 0u);             /* boot_a = UEFI */
+  WriteAndroidV4Header (Lun4.Sectors[20], 48u * 1024u * 1024u, 0u);  /* boot_b = HyperOS */
+
+  /* Must NOT refresh if active slot is B or if boot_a is HyperOS */
+  assert (SharkyShouldRefreshActiveSlotA (SharkySlotB, LowTriesAttr, SharkyBootImgUefi) == 0u);
+  assert (SharkyShouldRefreshActiveSlotA (SharkySlotA, LowTriesAttr, SharkyBootImgHyperOs) == 0u);
+  assert (SharkyShouldRefreshActiveSlotA (SharkySlotA, SHARKY_GPT_ATTR_TARGET_SLOT | LowBits, SharkyBootImgUefi) == 0u);
+  /* Must refresh when slot A is active, boot_a is UEFI, and tries<7 or ok==0 */
+  assert (SharkyShouldRefreshActiveSlotA (SharkySlotA, LowTriesAttr, SharkyBootImgUefi) == 1u);
+
+  Mod4 = SharkyRefreshSlotAGptLunInPlace (Lun4.Sectors[1], Lun4.Sectors[2], Npe, Lun4.Sectors[AltLba]);
+  assert (Mod4 == 2u); /* ONLY boot_a and init_boot_a needed refresh; boot_b untouched! */
+  memcpy (Lun4.Sectors[BakPelba], Lun4.Sectors[2], 2u * SHARKY_GPT_SECTOR_SIZE);
+  assert (SharkyValidateGptPrimary (Lun4.Sectors[1], Lun4.Sectors[2], NULL, NULL, NULL, NULL));
+  assert (SharkyValidateGptBackup (Lun4.Sectors[AltLba], AltLba, Pelba, 2ULL, Npe, NULL));
+  assert (SharkyFindBootAbEntries (Lun4.Sectors[2], Npe, &BootA, &BootB));
+  assert (BootA.Attributes == (SHARKY_GPT_ATTR_TARGET_SLOT | LowBits));
+  assert (BootB.Attributes == SlotBOrigAttr); /* boot_b 100% untouched */
+  /* Steady-state second call -> 0 modified, zero writes */
+  assert (SharkyShouldRefreshActiveSlotA (SharkySlotA, BootA.Attributes, SharkyBootImgUefi) == 0u);
+  assert (SharkyRefreshSlotAGptLunInPlace (Lun4.Sectors[1], Lun4.Sectors[2], Npe, Lun4.Sectors[AltLba]) == 0u);
+  printf ("[PASS] boot_a retry-count auto-refresh (tries/ok refresh, boot_b untouched, steady-state zero-write)\n");
 }
 
 int

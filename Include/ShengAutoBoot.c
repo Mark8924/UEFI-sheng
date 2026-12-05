@@ -420,6 +420,148 @@ ShengBootHyperOs (VOID)
   }
 }
 
+/* Auto-refresh active Windows boot_a GPT attributes (tries_remaining=7, successful=1)
+ * ONLY when slot A is active, boot_a holds UEFI-sheng, and we are about to boot Windows.
+ * Prevents Qualcomm ABL from marking boot_a unbootable after 7 Windows reboots.
+ * Steady-state boots perform zero UFS writes; NEVER modifies slot B or PMIC SDAM. */
+STATIC VOID
+ShengRefreshActiveSlotABootAttrs (VOID)
+{
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) ||
+      Handles == NULL || HandleCount == 0) {
+    return;
+  }
+
+  UINTN  EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
+  UINT8 *PrimHdr    = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *BakHdr     = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *BootHdrBuf = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *Entries    = AllocateZeroPool (EntriesBufSz);
+
+  if (PrimHdr != NULL && BakHdr != NULL && BootHdrBuf != NULL && Entries != NULL) {
+    BOOLEAN NeedRefresh = FALSE;
+
+    /* Pass 1: Confirm slot A is active, holds UEFI-sheng, and needs tries/successful refresh */
+    for (UINTN I = 0; I < HandleCount; I++) {
+      EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+          BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+          BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+          BlkIo->Media->LastBlock < 32ULL) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+        continue;
+      }
+      UINT32 Hsz = 0, Npe = 0;
+      UINT64 AltLba = 0, Pelba = 0;
+      if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+      UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+      UINTN  EntryBytes  = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
+      if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock || EntryBytes > EntriesBufSz) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
+        continue;
+      }
+      if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+      SHARKY_GPT_BOOT_INFO BootA, BootB;
+      if (!SharkyFindBootAbEntries (Entries, Npe, &BootA, &BootB)) {
+        continue;
+      }
+      SHARKY_SLOT ActiveSlot = SharkyDetectActiveSlot (BootA.Attributes, BootB.Attributes);
+      SHARKY_BOOTIMG_KIND KindA = SharkyBootImgUnknown;
+      if (ActiveSlot == SharkySlotA && BootA.StartLba > 0ULL && BootA.StartLba <= BlkIo->Media->LastBlock &&
+          !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, BootA.StartLba, SHARKY_GPT_SECTOR_SIZE, BootHdrBuf))) {
+        KindA = SharkyClassifyBootHeader (BootHdrBuf);
+      }
+      if (SharkyShouldRefreshActiveSlotA (ActiveSlot, BootA.Attributes, KindA)) {
+        NeedRefresh = TRUE;
+        DEBUG ((DEBUG_ERROR, "[SLOT-GUARD] boot_a attr=0x%016llx -> refreshing active slot A (tries=7, ok=1)\n",
+                BootA.Attributes));
+      }
+      break;
+    }
+
+    /* Pass 2: Refresh ONLY *_a entries across 4K UFS LUNs (Primary + Backup GPT) */
+    if (NeedRefresh) {
+      for (UINTN I = 0; I < HandleCount; I++) {
+        EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+        if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+            BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+            BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+            BlkIo->Media->LastBlock < 32ULL) {
+          continue;
+        }
+        if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+          continue;
+        }
+        UINT32 Hsz = 0, Npe = 0;
+        UINT64 AltLba = 0, Pelba = 0;
+        if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+          continue;
+        }
+        UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+        UINTN  EntryBytes  = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
+        if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock || EntryBytes > EntriesBufSz) {
+          continue;
+        }
+        if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
+          continue;
+        }
+        if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+          continue;
+        }
+
+        BOOLEAN BakValid = FALSE;
+        UINT64  BakPelba = 0ULL;
+        if (AltLba > Pelba + EntryBlocks && AltLba <= BlkIo->Media->LastBlock &&
+            !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr))) {
+          if (SharkyValidateGptBackup (BakHdr, AltLba, Pelba, EntryBlocks, Npe, &BakPelba)) {
+            BakValid = TRUE;
+          }
+        }
+
+        UINT32 Modified = SharkyRefreshSlotAGptLunInPlace (
+                            PrimHdr,
+                            Entries,
+                            Npe,
+                            BakValid ? BakHdr : NULL
+                            );
+        if (Modified == 0U) {
+          continue;
+        }
+
+        EFI_STATUS St1 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
+        EFI_STATUS St2 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
+        EFI_STATUS St3 = EFI_SUCCESS;
+        EFI_STATUS St4 = EFI_SUCCESS;
+        if (BakValid) {
+          St3 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
+          St4 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
+        }
+        BlkIo->FlushBlocks (BlkIo);
+        DEBUG ((DEBUG_ERROR, "[SLOT-GUARD] LUN[%u] refreshed %u slot_a entries (w=%r/%r/%r/%r)\n",
+                (UINT32)I, Modified, St1, St2, St3, St4));
+        (VOID)St1; (VOID)St2; (VOID)St3; (VOID)St4;
+      }
+    }
+  }
+
+  if (PrimHdr != NULL)    { FreePool (PrimHdr); }
+  if (BakHdr != NULL)     { FreePool (BakHdr); }
+  if (BootHdrBuf != NULL) { FreePool (BootHdrBuf); }
+  if (Entries != NULL)    { FreePool (Entries); }
+  FreePool (Handles);
+}
+
 STATIC BOOLEAN
 ShengPollKey (OUT EFI_INPUT_KEY *Key)
 {
@@ -713,6 +855,8 @@ ShengTryBootFromAllFs (VOID)
   if (HasWin11 || HasWinPe) {
     (VOID)ShengShowBootMenu (HasWin11, HasWinPe);
   }
+  /* Refresh active Windows boot_a tries_remaining=7 & successful=1 (no-op if already set or on HyperOS slot) */
+  ShengRefreshActiveSlotABootAttrs ();
 
   for (UINTN P = 0; P < ARRAY_SIZE (Paths); P++) {
     for (UINTN I = 0; I < HandleCount; I++) {
