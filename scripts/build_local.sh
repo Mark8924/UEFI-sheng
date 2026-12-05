@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Local build of BOTH daily (UEFI-sheng.img) and test (UEFI-sheng-test.img) inside persistent winuefi-builder container
+case "${SHENG_12GB_MEMORY_MAP:-0}" in
+  0|1) ;;
+  *) echo "SHENG_12GB_MEMORY_MAP must be 0 or 1" >&2; exit 2 ;;
+esac
 cd /work
 iasl -p /winuefi/AcpiTables/SSDT_Sheng /winuefi/AcpiTables/SSDT_Sheng.asl
 python3 - << 'PY'
@@ -13,6 +17,12 @@ code = "\n".join(line[10:] if line.startswith("          ") else line for line i
 code = code.replace('"uefi-src/', '"/work/').replace("'uefi-src/", "'/work/").replace('"winuefi/', '"/winuefi/').replace("'winuefi/", "'/winuefi/")
 exec(compile(code, "ci_patch", "exec"), {"re": re})
 PY
+
+if [[ "${SHENG_12GB_MEMORY_MAP:-0}" == 1 ]]; then
+  memory_map="/work/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c"
+  { printf '#define SHENG_12GB_MEMORY_MAP 1\n'; cat "$memory_map"; } > "${memory_map}.tmp"
+  mv "${memory_map}.tmp" "$memory_map"
+fi
 
 pack_img() {
   local fd_path="$1"
