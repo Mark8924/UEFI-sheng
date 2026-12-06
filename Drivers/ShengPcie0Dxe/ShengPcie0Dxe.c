@@ -14,9 +14,14 @@
 #include <Library/UefiBootServicesTableLib.h>
 
 #define PA_GCC                  0x00100000ULL
+#define PA_QUP1_SE0_I2C         0x00A80000ULL
 #define PA_PCIE0_PARF           0x01C00000ULL
 #define PA_PCIE0_PHY            0x01C06000ULL
 #define PA_TCSR_CLKREF          0x01FD5000ULL
+#define PA_EUSB2_PHY            0x088E3000ULL
+#define PA_QMP_USB3_PHY         0x088E8000ULL
+#define PA_USB0_DWC3            0x0A600000ULL
+#define PA_USB0_QSCRATCH        0x0A6F8800ULL
 #define PA_SPMI_CORE            0x0C400000ULL
 #define PA_SPMI_CNFG            0x0C42D000ULL
 #define PA_SPMI_OBSRVR          0x0C440000ULL
@@ -31,6 +36,10 @@
 #define SZ_PCIE0_MEM            0x03D00000ULL
 #define PA_CMD_DB               0x81C60000ULL
 
+#define GPIO_PS5169_EN          7U
+#define GPIO_USB_ORIENT         11U
+#define GPIO_I2C0_SDA           28U
+#define GPIO_I2C0_SCL           29U
 #define GPIO_WLAN_EN            80U
 #define GPIO_PCIE0_PERST        94U
 #define GPIO_PCIE0_CLKREQ       95U
@@ -156,6 +165,21 @@ TlmmWrite (UINT32 Pin, BOOLEAN High)
   UINT32 Val = MmioRead32 (Reg);
   if (High) { Val |= 2U; } else { Val &= ~2U; }
   MmioWrite32 (Reg, Val);
+}
+
+STATIC BOOLEAN
+TlmmRead (UINT32 Pin)
+{
+  UINTN Reg = (UINTN)(PA_TLMM + Pin * TLMM_GPIO_STRIDE + 4U);
+  return (MmioRead32 (Reg) & 1U) != 0U;
+}
+
+STATIC VOID
+MmioRmw32 (UINTN Addr, UINT32 Mask, UINT32 Val)
+{
+  UINT32 Reg = (MmioRead32 (Addr) & ~Mask) | (Val & Mask);
+  MmioWrite32 (Addr, Reg);
+  (VOID)MmioRead32 (Addr);
 }
 
 STATIC BOOLEAN
@@ -304,13 +328,14 @@ EnableSleepClkAndRails (VOID)
   UINT32 DrvMajor = (MmioRead32 ((UINTN)PA_APPS_RSC) >> 16) & 0xFFU;
   MmioWrite32 ((UINTN)(PA_APPS_RSC + 0x0D00U), 7U);
 
-  STATIC CONST struct { CONST CHAR8 *Name; UINT32 Mv; } Rails[8] = {
+  STATIC CONST struct { CONST CHAR8 *Name; UINT32 Mv; } Rails[10] = {
     { "smpg5", 1000U }, { "ldob15", 1800U }, { "smpg2", 980U },
     { "smpe4", 950U },  { "smpg4", 1350U },  { "smpg6", 1900U },
-    { "ldoe1", 880U },  { "ldoe3", 1200U }
+    { "ldoe1", 880U },  { "ldoe3", 1200U },  { "ldof3", 912U },
+    { "ldob5", 3104U }
   };
   UINT32 VotedMask = 0U;
-  for (UINT32 i = 0; i < 8U; i++) {
+  for (UINT32 i = 0; i < 10U; i++) {
     RPMH_RES Res;
     if (!CmdDbFind (mCmdDbCopy, sizeof (mCmdDbCopy), Rails[i].Name, &Res)) { continue; }
     RpmhSendOne (DrvMajor, Res.Address + 8U, 7U);
@@ -471,12 +496,163 @@ SetupPcie0SmmuCoherentIdentity (VOID)
           (NumCbs >= 4U) ? SelCb[3] : 0xFFU, MmioRead32 (SmmuBase + 0x48U)));
 }
 
-/* Cold-boot USB30_PRIM bring-up:
- * On `fastboot boot`, Qualcomm ABL's Fastboot already powered on USB30_PRIM GDSC + clocks + PHY.
- * On `boot_a` cold boot (Fastboot=0), ABL skips Fastboot and leaves GCC_USB30_PRIM collapsed/gated,
- * causing Windows DSDT URS0 (urssynopsys.sys @ 0x0A600000) to hang the SM8550 NoC during the boot
- * spinner and trigger a PSHOLD reboot loop. Uncollapse GDSC & enable clocks when off; leave fastboot
- * state untouched when already ON. Offsets verified from mainline Linux drivers/clk/qcom/gcc-sm8550.c. */
+/* SM8550 QMP USB3-DP Combo PHY tables (phy-qcom-qmp-combo.c, sm8550_usb3dpphy_cfg) */
+typedef struct {
+  UINT16 Offset;
+  UINT8  Value;
+  UINT8  Lanes;
+} USB_QMP_REG;
+
+STATIC CONST USB_QMP_REG mUsbSerdes[] = {
+  {0x000U,0xC0U,3},{0x004U,0x01U,3},{0x010U,0x02U,3},{0x014U,0x16U,3},
+  {0x018U,0x36U,3},{0x01CU,0x04U,3},{0x020U,0x16U,3},{0x024U,0x41U,3},
+  {0x028U,0x41U,3},{0x02CU,0x00U,3},{0x030U,0x55U,3},{0x034U,0x75U,3},
+  {0x038U,0x01U,3},{0x03CU,0x01U,3},{0x048U,0x25U,3},{0x04CU,0x02U,3},
+  {0x050U,0x5CU,3},{0x054U,0x0FU,3},{0x058U,0x5CU,3},{0x05CU,0x0FU,3},
+  {0x060U,0xC0U,3},{0x064U,0x01U,3},{0x070U,0x02U,3},{0x074U,0x16U,3},
+  {0x078U,0x36U,3},{0x080U,0x08U,3},{0x084U,0x1AU,3},{0x088U,0x41U,3},
+  {0x08CU,0x00U,3},{0x090U,0x55U,3},{0x094U,0x75U,3},{0x098U,0x01U,3},
+  {0x0A8U,0x25U,3},{0x0ACU,0x02U,3},{0x0BCU,0x0AU,3},{0x0C0U,0x01U,3},
+  {0x0CCU,0x62U,3},{0x0D0U,0x02U,3},{0x0E8U,0x0CU,3},{0x110U,0x1AU,3},
+  {0x124U,0x14U,3},{0x140U,0x04U,3},{0x170U,0x20U,3},{0x174U,0x16U,3},
+  {0x1A4U,0xB6U,3},{0x1A8U,0x4BU,3},{0x1ACU,0x37U,3},{0x1B4U,0x0CU,3},
+};
+
+STATIC CONST USB_QMP_REG mUsbTx[] = {
+  {0x034U,0x00U,3},{0x038U,0x00U,3},{0x03CU,0x1FU,3},{0x040U,0x09U,3},
+  {0x084U,0xF5U,3},{0x08CU,0x3FU,3},{0x090U,0x3FU,3},{0x094U,0x5FU,3},
+  {0x0A4U,0x12U,3},{0x0E4U,0x21U,1},{0x0E4U,0x05U,2},
+};
+
+STATIC CONST USB_QMP_REG mUsbRx[] = {
+  {0x008U,0x0AU,3},{0x014U,0x06U,3},{0x030U,0x2FU,3},{0x034U,0x7FU,3},
+  {0x03CU,0xFFU,3},{0x040U,0x0FU,3},{0x044U,0x99U,3},{0x04CU,0x08U,3},
+  {0x050U,0x08U,3},{0x054U,0x00U,3},{0x058U,0x0AU,3},{0x060U,0xA0U,3},
+  {0x0D4U,0x54U,3},{0x0D8U,0x0FU,3},{0x0DCU,0x13U,3},{0x0ECU,0x0FU,3},
+  {0x0F0U,0x4AU,3},{0x0F4U,0x0AU,3},{0x0F8U,0x07U,3},{0x0FCU,0x00U,3},
+  {0x110U,0x47U,3},{0x11CU,0x04U,3},{0x124U,0x0EU,3},{0x170U,0xDCU,3},
+  {0x174U,0x5CU,3},{0x178U,0x9CU,3},{0x17CU,0x1DU,3},{0x180U,0x09U,3},
+  {0x1A0U,0x04U,3},{0x1A4U,0x38U,3},{0x1A8U,0x0CU,3},{0x1B0U,0x10U,3},
+  {0x1E4U,0x14U,3},{0x1F8U,0x08U,3},
+  {0x15CU,0x3FU,1},{0x160U,0xBFU,1},{0x164U,0xFFU,1},{0x168U,0xDFU,1},{0x16CU,0xEDU,1},
+  {0x15CU,0xBFU,2},{0x160U,0xBFU,2},{0x164U,0xBFU,2},{0x168U,0xDFU,2},{0x16CU,0xFDU,2},
+};
+
+STATIC CONST USB_QMP_REG mUsbPcs[] = {
+  {0x0C4U,0xC4U,3},{0x0C8U,0x89U,3},{0x0CCU,0x20U,3},{0x0D8U,0x13U,3},
+  {0x0DCU,0x21U,3},{0x188U,0x99U,3},{0x190U,0xE7U,3},{0x194U,0x03U,3},
+  {0x1B0U,0x0AU,3},{0x1C0U,0x88U,3},{0x1C4U,0x13U,3},{0x1D0U,0x0CU,3},
+  {0x1DCU,0x4BU,3},{0x1ECU,0x10U,3},
+};
+
+STATIC CONST USB_QMP_REG mUsbPcsUsb[] = {
+  {0x018U,0xF8U,3},{0x03CU,0x07U,3},{0x040U,0x40U,3},{0x044U,0x00U,3},{0x000U,0x68U,3},
+};
+
+STATIC VOID
+GeniI2cAbort (UINTN Base)
+{
+  MmioWrite32 (Base + 0x0604U, (1U << 2));
+  for (UINT32 i = 0; i < 200U; i++) {
+    UINT32 St = MmioRead32 (Base + 0x0610U);
+    if (St & (1U << 4)) { MmioWrite32 (Base + 0x0618U, St); return; }
+    gBS->Stall (10);
+  }
+  MmioWrite32 (Base + 0x0604U, (1U << 1));
+  for (UINT32 i = 0; i < 200U; i++) {
+    UINT32 St = MmioRead32 (Base + 0x0610U);
+    if (St & (1U << 5)) { MmioWrite32 (Base + 0x0618U, St); return; }
+    gBS->Stall (10);
+  }
+}
+
+STATIC BOOLEAN
+GeniI2cWriteReg8 (UINTN Base, UINT8 Addr7, UINT8 Reg, UINT8 Val)
+{
+  UINT32 Word = (UINT32)Reg | ((UINT32)Val << 8);
+  MmioWrite32 (Base + 0x0618U, 0xFFFFFFFFU);
+  MmioWrite32 (Base + 0x026CU, 2U);
+  MmioWrite32 (Base + 0x0600U, (1U << 27) | ((UINT32)(Addr7 & 0x7FU) << 9));
+  MmioWrite32 (Base + 0x0700U, Word);
+  for (UINT32 t = 0; t < 3000U; t++) {
+    UINT32 St = MmioRead32 (Base + 0x0610U);
+    if (St & ((1U << 1) | (1U << 2) | (1U << 3) | (0x3FU << 9))) {
+      MmioWrite32 (Base + 0x0618U, St);
+      GeniI2cAbort (Base);
+      return FALSE;
+    }
+    if (St & 1U) {
+      MmioWrite32 (Base + 0x0618U, St);
+      return TRUE;
+    }
+    gBS->Stall (10);
+  }
+  GeniI2cAbort (Base);
+  return FALSE;
+}
+
+STATIC UINT32
+ShengPs5169Init (BOOLEAN Reverse)
+{
+  TlmmCfg (GPIO_I2C0_SDA, 1U, 0U, 3U, FALSE);
+  TlmmCfg (GPIO_I2C0_SCL, 1U, 0U, 3U, FALSE);
+  TlmmCfg (GPIO_PS5169_EN, 0U, 0U, 0U, TRUE);
+  TlmmWrite (GPIO_PS5169_EN, TRUE);
+  StallMs (20);
+
+  /* Vote GPLL0 + QUP1 SE0 clocks */
+  MmioRmw32 ((UINTN)(PA_GCC + 0x52018U), 1U, 1U);
+  for (UINT32 g = 0; g < 1000U; g++) {
+    if (MmioRead32 ((UINTN)PA_GCC) & (1U << 31)) { break; }
+    gBS->Stall (10);
+  }
+  MmioRmw32 ((UINTN)(PA_GCC + GCC_VOTE_8), (0x1FU << 18), (0x1FU << 18));
+  STATIC CONST UINT32 QupHalts[5] = { 0x2327CU, 0x23280U, 0x23284U, 0x23294U, 0x18004U };
+  BOOLEAN ClkOk = FALSE;
+  for (UINT32 t = 0; t < 1000U; t++) {
+    ClkOk = TRUE;
+    for (UINT32 i = 0; i < 5U; i++) {
+      UINT32 V = MmioRead32 ((UINTN)(PA_GCC + QupHalts[i]));
+      if ((V & (1U << 31)) != 0U && (V & 2U) == 0U) { ClkOk = FALSE; break; }
+    }
+    if (ClkOk) { break; }
+    gBS->Stall (10);
+  }
+  if (!ClkOk) { return 0U; }
+
+  UINTN I2c = (UINTN)PA_QUP1_SE0_I2C;
+  if (((MmioRead32 (I2c + 0x0068U) >> 8) & 0xFFU) != 3U) { return 0U; }
+  MmioWrite32 (I2c + 0x0258U, 0U);
+  MmioWrite32 (I2c + 0x0260U, 0x0007F8FEU);
+  MmioWrite32 (I2c + 0x0264U, 0x000FFEFEU);
+  MmioWrite32 (I2c + 0x0284U, 0x0007F8FEU);
+  MmioWrite32 (I2c + 0x0288U, 0x000FFEFEU);
+  MmioWrite32 (I2c + 0x0048U, (7U << 4) | 1U);
+  MmioWrite32 (I2c + 0x0278U, (10U << 20) | (11U << 10) | 26U);
+
+  STATIC CONST UINT8 CfgSeq[][2] = {
+    {0x9D,0x80}, {0xFF,10}, {0x9D,0x00}, {0x40,0x80},
+    {0xA0,0x02}, {0x8D,0x01}, {0x90,0x01},
+    {0x51,0x87}, {0x50,0x20}, {0x54,0x11}, {0x5D,0x66}, {0x52,0x50},
+    {0x55,0x00}, {0x56,0x00}, {0x57,0x00}, {0x58,0x00}, {0x59,0x00},
+    {0x5A,0x00}, {0x5B,0x00}, {0x5E,0x06}, {0x5F,0x00}, {0x60,0x00},
+    {0x61,0x03}, {0x65,0x40}, {0x66,0x00}, {0x67,0x03}, {0x75,0x0C},
+    {0x77,0x00}, {0x78,0x7C}
+  };
+  UINT32 OkCnt = 0U;
+  for (UINTN i = 0; i < ARRAY_SIZE (CfgSeq); i++) {
+    if (CfgSeq[i][0] == 0xFFU) { StallMs (CfgSeq[i][1]); continue; }
+    if (GeniI2cWriteReg8 (I2c, 0x28U, CfgSeq[i][0], CfgSeq[i][1])) { OkCnt++; }
+  }
+  if (GeniI2cWriteReg8 (I2c, 0x28U, 0x40U, Reverse ? 0xD0U : 0xC0U)) { OkCnt++; }
+  return OkCnt;
+}
+
+/* Cold-boot USB30_PRIM + eUSB2 HS PHY + QMP USB3-DP Combo PHY + Parade PS5169 + DWC3 Host bring-up:
+ * On cold boot (boot_a/boot_b without ABL Fastboot USB init), XBL/ABL leaves USB30_PRIM partially
+ * powered while holding GCC_USB3_PHY_PRIM_BCR in reset, TCSR USB2/USB3 refclks OFF, PIPE_CBCR halted,
+ * PS5169 unconfigured, and DWC3 USBSTS.CNR stuck at 1, causing Windows usbxhci.sys to fail start
+ * with Code 10 (0xC0000001). Bring up the complete SM8550 USB2+USB3 Host path before Windows boots. */
 STATIC VOID
 ShengUsb3ColdBootInit (
   VOID
@@ -485,45 +661,31 @@ ShengUsb3ColdBootInit (
   UINT32 Gdsc = MmioRead32 ((UINTN)(PA_GCC + 0x39004U));
   UINT32 Mstr = MmioRead32 ((UINTN)(PA_GCC + 0x39018U));
 
-  if ((Gdsc & (1U << 31)) != 0U && (Mstr & (1U << 31)) == 0U) {
-    DEBUG ((DEBUG_ERROR, "ShengUsb3ColdBoot: already ON (gdsc=%08x mstr=%08x)\n", Gdsc, Mstr));
-    return;
+  /* 1. Ensure USB30_PRIM GDSC, RCGs, and branch clocks are ON */
+  if ((Gdsc & (1U << 31)) == 0U || (Mstr & (1U << 31)) != 0U) {
+    MmioRmw32 ((UINTN)(PA_GCC + 0x39000U), 1U, 0U);
+    MmioRmw32 ((UINTN)(PA_GCC + 0x39004U), 1U, 0U);
+    for (UINT32 t = 0; t < 500U; t++) {
+      Gdsc = MmioRead32 ((UINTN)(PA_GCC + 0x39004U));
+      if (Gdsc & (1U << 31)) { break; }
+      gBS->Stall (10);
+    }
+    MmioWrite32 ((UINTN)(PA_GCC + 0x39034U), 0U);
+    MmioWrite32 ((UINTN)(PA_GCC + 0x39038U), 0U);
+    MmioWrite32 ((UINTN)(PA_GCC + 0x3903CU), 0U);
+    MmioWrite32 ((UINTN)(PA_GCC + 0x39030U), (1U << 8) | 5U);
+    MmioRmw32 ((UINTN)(PA_GCC + 0x3902CU), 1U, 1U);
+    for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x3902CU)) & 1U); t++) { gBS->Stall (10); }
+
+    MmioWrite32 ((UINTN)(PA_GCC + 0x39048U), 0U);
+    MmioRmw32 ((UINTN)(PA_GCC + 0x39044U), 1U, 1U);
+    for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x39044U)) & 1U); t++) { gBS->Stall (10); }
+
+    MmioWrite32 ((UINTN)(PA_GCC + 0x39074U), 0U);
+    MmioRmw32 ((UINTN)(PA_GCC + 0x39070U), 1U, 1U);
+    for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x39070U)) & 1U); t++) { gBS->Stall (10); }
   }
 
-  /* Ensure USB30_PRIM_BCR reset is deasserted */
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39000U), MmioRead32 ((UINTN)(PA_GCC + 0x39000U)) & ~1U);
-
-  /* Uncollapse usb30_prim_gdsc (0x39004) and wait for PWR_ON (bit 31) */
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39004U), Gdsc & ~1U);
-  for (UINT32 t = 0; t < 500U; t++) {
-    Gdsc = MmioRead32 ((UINTN)(PA_GCC + 0x39004U));
-    if (Gdsc & (1U << 31)) { break; }
-    gBS->Stall (10);
-  }
-
-  /* Configure RCGs:
-   *  - usb30_prim_master_clk_src (0x3902C): GPLL0_OUT_MAIN (src=1) / 3 (hid_div=5) = 200 MHz
-   *  - usb30_prim_mock_utmi_clk_src (0x39044): BI_TCXO (src=0) = 19.2 MHz
-   *  - usb3_prim_phy_aux_clk_src (0x39070): BI_TCXO (src=0) = 19.2 MHz
-   *  - usb3_prim_phy_pipe_clk_src mux (0x3906C): BI_TCXO (2) safe fallback without SS PHY lock */
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39034U), 0U);
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39038U), 0U);
-  MmioWrite32 ((UINTN)(PA_GCC + 0x3903CU), 0U);
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39030U), (1U << 8) | 5U);
-  MmioWrite32 ((UINTN)(PA_GCC + 0x3902CU), MmioRead32 ((UINTN)(PA_GCC + 0x3902CU)) | 1U);
-  for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x3902CU)) & 1U); t++) { gBS->Stall (10); }
-
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39048U), 0U);
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39044U), MmioRead32 ((UINTN)(PA_GCC + 0x39044U)) | 1U);
-  for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x39044U)) & 1U); t++) { gBS->Stall (10); }
-
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39074U), 0U);
-  MmioWrite32 ((UINTN)(PA_GCC + 0x39070U), MmioRead32 ((UINTN)(PA_GCC + 0x39070U)) | 1U);
-  for (UINT32 t = 0; t < 200U && (MmioRead32 ((UINTN)(PA_GCC + 0x39070U)) & 1U); t++) { gBS->Stall (10); }
-
-  MmioWrite32 ((UINTN)(PA_GCC + 0x3906CU), (MmioRead32 ((UINTN)(PA_GCC + 0x3906CU)) & ~3U) | 2U);
-
-  /* Enable all USB30_PRIM AXI/master/sleep/utmi/phy branch clocks */
   STATIC CONST UINT32 UsbCbcrs[] = {
     0x39088U, /* gcc_cfg_noc_usb3_prim_axi_clk */
     0x3908CU, /* gcc_aggre_usb3_prim_axi_clk */
@@ -535,18 +697,178 @@ ShengUsb3ColdBootInit (
     0x39068U  /* gcc_usb3_prim_phy_pipe_clk */
   };
   for (UINTN i = 0; i < ARRAY_SIZE (UsbCbcrs); i++) {
-    MmioWrite32 ((UINTN)(PA_GCC + UsbCbcrs[i]), MmioRead32 ((UINTN)(PA_GCC + UsbCbcrs[i])) | 1U);
+    MmioRmw32 ((UINTN)(PA_GCC + UsbCbcrs[i]), 1U, 1U);
   }
   for (UINT32 t = 0; t < 500U; t++) {
     Mstr = MmioRead32 ((UINTN)(PA_GCC + 0x39018U));
     if ((Mstr & (1U << 31)) == 0U) { break; }
     gBS->Stall (10);
   }
-  UINT32 SnpsId = 0U;
-  if ((Gdsc & (1U << 31)) != 0U && (Mstr & (1U << 31)) == 0U) {
-    SnpsId = MmioRead32 ((UINTN)0x0A60C120ULL);
+
+  /* 2. Enable TCSR 38.4 MHz (xo_board 76.8 MHz / 2) USB2 + USB3 PHY reference clocks */
+  MmioRmw32 ((UINTN)(PA_TCSR_CLKREF + 0x118U), 1U, 1U);
+  MmioRmw32 ((UINTN)(PA_TCSR_CLKREF + 0x108U), 1U, 1U);
+  gBS->Stall (200);
+
+  /* 2b. PM8550B eUSB2 Repeater (SPMI v7 PPID 0x7FD, APPS-owned APID) Host-mode init
+   * per mainline phy-qcom-eusb2-repeater.c before SNPS eUSB2 HS PHY bring-up. */
+  {
+    UINT32 Ver   = MmioRead32 ((UINTN)PA_SPMI_CORE);
+    UINT32 Apids = MmioRead32 ((UINTN)(PA_SPMI_CORE + 0x04U)) & 0x7FFU;
+    INT32  RptrApid = -1;
+    if ((Ver & 0xF0000000U) == 0x70000000U && Apids > 0U && Apids <= 1024U) {
+      for (UINT32 i = 0; i < Apids; i++) {
+        UINT32 m = MmioRead32 ((UINTN)(PA_SPMI_CORE + 0x2000U + 4U * i));
+        if (!m || (((m >> 8) & 0xFFFU) != 0x7FDU)) { continue; }
+        if ((MmioRead32 ((UINTN)(PA_SPMI_CNFG + 4U * i)) & 7U) == 0U) { RptrApid = (INT32)i; break; }
+      }
+    }
+    if (RptrApid >= 0) {
+      SpmiChnWr8 ((UINT32)RptrApid, 0x46U, 0x80U); /* EUSB2_EN_CTL1: RPTR_EN */
+      SpmiChnWr8 ((UINT32)RptrApid, 0x51U, 0x08U); /* EUSB2_TUNE_IUSB2 */
+      SpmiChnWr8 ((UINT32)RptrApid, 0x54U, 0x03U); /* EUSB2_TUNE_SQUELCH_U */
+      SpmiChnWr8 ((UINT32)RptrApid, 0x57U, 0x05U); /* EUSB2_TUNE_USB2_PREEM */
+      for (UINT32 t = 0; t < 20U; t++) {
+        UINT8 St = 0;
+        if (SpmiObsRd8 ((UINT32)RptrApid, 0x08U, &St) && (St & 0x80U)) { break; }
+        gBS->Stall (50);
+      }
+      /* PHY_MODE_USB_HOST workaround: force 19.2 MHz clock enabled */
+      SpmiChnWr8 ((UINT32)RptrApid, 0xE8U, 0x40U); /* EUSB2_FORCE_EN_5: F_CLK_19P2M_EN */
+      SpmiChnWr8 ((UINT32)RptrApid, 0xEDU, 0x40U); /* EUSB2_FORCE_VAL_5: V_CLK_19P2M_EN */
+    }
   }
-  DEBUG ((DEBUG_ERROR, "ShengUsb3ColdBoot: brought up gdsc=%08x mstr=%08x snpsid=%08x\n", Gdsc, Mstr, SnpsId));
+
+  /* 3. SNPS eUSB2 HS PHY (0x088E3000, 38.4 MHz refclk: xo_board=76.8MHz / 2 -> RPMH_CXO_CLK -> TCSR_USB2_CLKREF_EN) */
+  MmioWrite32 ((UINTN)(PA_GCC + 0x12000U), 1U);
+  gBS->Stall (150);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x12000U), 0U);
+  gBS->Stall (100);
+
+  UINTN Eusb = (UINTN)PA_EUSB2_PHY;
+  MmioRmw32 (Eusb + 0x94U, (1U << 1), (1U << 1));
+  MmioRmw32 (Eusb + 0x50U, (1U << 1), (1U << 1));
+  MmioRmw32 (Eusb + 0x54U, (1U << 0) | (1U << 3), (1U << 0) | (1U << 3));
+  MmioRmw32 (Eusb + 0x130U, (1U << 2), (1U << 2));
+  MmioRmw32 (Eusb + 0x98U, (1U << 6), 0U);
+  MmioRmw32 (Eusb + 0xB8U, (1U << 0), (1U << 0));
+  MmioRmw32 (Eusb + 0x54U, (7U << 4), (4U << 4)); /* FSEL_38_4_MHZ_VAL = 0x4 */
+  MmioRmw32 (Eusb + 0x5CU, 0xFFU, 0xC8U);          /* DIV_7_0_38_4_MHZ_VAL = 0xC8 */
+  MmioRmw32 (Eusb + 0x60U, 0x0FU, 0x00U);          /* DIV_11_8_38_4_MHZ_VAL = 0x0 */
+  MmioRmw32 (Eusb + 0x60U, 0xF0U, 0x00U);          /* PLL_REF_DIV = 0x0 */
+  MmioRmw32 (Eusb + 0x58U, 0xFEU, 0x00U);
+  MmioRmw32 (Eusb + 0x68U, 0xFCU, (0x8U << 2));
+  MmioRmw32 (Eusb + 0x68U, 0x03U, 0x01U);
+  MmioRmw32 (Eusb + 0x6CU, 0x1FU, 0x10U);
+  MmioRmw32 (Eusb + 0x70U, 0x07U, 0x00U);
+  MmioRmw32 (Eusb + 0x6CU, 0xC0U, (0x1U << 6));
+  MmioRmw32 (Eusb + 0x64U, (1U << 4), (1U << 4));
+  MmioRmw32 (Eusb + 0x7CU, 0x07U, 0x00U);
+  MmioRmw32 (Eusb + 0x7CU, (3U << 5), (2U << 5));
+  MmioRmw32 (Eusb + 0x7CU, (3U << 3), (1U << 3));
+  MmioRmw32 (Eusb + 0x78U, (7U << 3), (3U << 3));
+  MmioRmw32 (Eusb + 0x78U, (3U << 6), 0x00U);
+  MmioRmw32 (Eusb + 0x64U, (1U << 3) | (1U << 2), (1U << 3) | (1U << 2));
+  MmioRmw32 (Eusb + 0x3CU, (1U << 0), (1U << 0));
+  MmioRmw32 (Eusb + 0x54U, (1U << 1), (1U << 1));
+  MmioRmw32 (Eusb + 0x54U, (1U << 2), 0U);
+  MmioRmw32 (Eusb + 0x50U, (1U << 1), 0U);
+  MmioRmw32 (Eusb + 0x64U, (1U << 3), 0U);
+  MmioRmw32 (Eusb + 0x94U, (1U << 1), 0U);
+
+  /* 4. QMP USB3-DP Combo PHY (0x088E8000, sm8550_usb3dpphy_cfg) */
+  BOOLEAN Reverse = TlmmRead (GPIO_USB_ORIENT);
+  if ((MmioRead32 ((UINTN)(PA_GCC + 0x50018U)) & (1U << 31)) == 0U) {
+    MmioRmw32 ((UINTN)(PA_GCC + 0x50018U), 1U, 0U);
+    for (UINT32 t = 0; t < 500U; t++) {
+      if (MmioRead32 ((UINTN)(PA_GCC + 0x50018U)) & (1U << 31)) { break; }
+      gBS->Stall (20);
+    }
+  }
+  MmioWrite32 ((UINTN)(PA_GCC + 0x50000U), 1U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x50008U), 1U);
+  gBS->Stall (150);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x50008U), 0U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x50004U), 0U);
+  MmioWrite32 ((UINTN)(PA_GCC + 0x50000U), 0U);
+  gBS->Stall (150);
+
+  MmioRmw32 ((UINTN)(PA_GCC + 0x3906CU), 3U, 0U); /* PIPE_MUX = QMP PIPE clk */
+  MmioRmw32 ((UINTN)(PA_GCC + 0x39068U), 1U, 1U);
+
+  UINTN Qmp = (UINTN)PA_QMP_USB3_PHY;
+  MmioRmw32 (Qmp + 0x0008U, 1U, 1U);
+  MmioRmw32 (Qmp + 0x001CU, 0x0FU, 0x0FU);
+  MmioWrite32 (Qmp + 0x0010U, 0x02U | (Reverse ? 0x01U : 0U));
+  MmioWrite32 (Qmp + 0x0000U, 0x01U);
+  MmioRmw32 (Qmp + 0x001CU, 0x0CU, 0x00U);
+  MmioRmw32 (Qmp + 0x000CU, 0x03U, 0x00U);
+  MmioRmw32 (Qmp + 0x0004U, 0x01U, 0x00U);
+  MmioRmw32 (Qmp + 0x1C40U, 0x01U, 0x01U);
+
+  for (UINTN i = 0; i < ARRAY_SIZE (mUsbSerdes); i++) {
+    MmioWrite32 (Qmp + 0x1000U + mUsbSerdes[i].Offset, mUsbSerdes[i].Value);
+  }
+  for (UINTN i = 0; i < ARRAY_SIZE (mUsbTx); i++) {
+    if (mUsbTx[i].Lanes & 1U) { MmioWrite32 (Qmp + 0x1200U + mUsbTx[i].Offset, mUsbTx[i].Value); }
+    if (mUsbTx[i].Lanes & 2U) { MmioWrite32 (Qmp + 0x1600U + mUsbTx[i].Offset, mUsbTx[i].Value); }
+  }
+  for (UINTN i = 0; i < ARRAY_SIZE (mUsbRx); i++) {
+    if (mUsbRx[i].Lanes & 1U) { MmioWrite32 (Qmp + 0x1400U + mUsbRx[i].Offset, mUsbRx[i].Value); }
+    if (mUsbRx[i].Lanes & 2U) { MmioWrite32 (Qmp + 0x1800U + mUsbRx[i].Offset, mUsbRx[i].Value); }
+  }
+  for (UINTN i = 0; i < ARRAY_SIZE (mUsbPcs); i++) {
+    MmioWrite32 (Qmp + 0x1C00U + mUsbPcs[i].Offset, mUsbPcs[i].Value);
+  }
+  for (UINTN i = 0; i < ARRAY_SIZE (mUsbPcsUsb); i++) {
+    MmioWrite32 (Qmp + 0x1F00U + mUsbPcsUsb[i].Offset, mUsbPcsUsb[i].Value);
+  }
+  MmioRmw32 (Qmp + 0x1C00U, 0x01U, 0x00U);
+  MmioRmw32 (Qmp + 0x1C44U, 0x03U, 0x03U);
+
+  BOOLEAN QmpOk = FALSE;
+  for (UINT32 t = 0; t < 100U; t++) {
+    if ((MmioRead32 (Qmp + 0x1C14U) & (1U << 6)) == 0U) { QmpOk = TRUE; break; }
+    gBS->Stall (200);
+  }
+
+  /* 5. Parade PS5169 USB-C 10 Gbps redriver/mux (@0x28 on QUP1 SE0 I2C0) */
+  UINT32 PsWr = ShengPs5169Init (Reverse);
+
+  /* 6. QSCRATCH + DWC3 core soft reset in Host mode with SM8550 PHY quirks */
+  MmioRmw32 ((UINTN)(PA_USB0_QSCRATCH + 0x08U), (1U << 0) | (1U << 3) | (1U << 8), 0U);
+  MmioRmw32 ((UINTN)(PA_USB0_QSCRATCH + 0x10U), (1U << 20) | (1U << 28), 0U); /* Clear HS VBUS SW override in Host mode */
+  UINTN Dwc = (UINTN)PA_USB0_DWC3;
+  MmioRmw32 (Dwc + 0xC110U, (1U << 11), (1U << 11));
+  MmioRmw32 (Dwc + 0xC200U, (1U << 31), (1U << 31));
+  MmioRmw32 (Dwc + 0xC2C0U, (1U << 31), (1U << 31));
+  StallMs (50);
+  MmioRmw32 (Dwc + 0xC200U, (1U << 31), 0U);
+  MmioRmw32 (Dwc + 0xC2C0U, (1U << 31), 0U);
+  StallMs (50);
+  MmioRmw32 (Dwc + 0xC110U, (1U << 11), 0U);
+  /* sm8550.dtsi quirks: clear GUSB2PHYCFG.SUSPHY/ENBLSLPM, GUSB3PIPECTL.SUSPENDENABLE/UX_EXIT_PX,
+   * disable SS/HS park mode (STAR 9001415732), and cap to USB 3.2 Gen 1 (5 Gbps, sheng hardware spec) */
+  MmioRmw32 (Dwc + 0xC200U, (1U << 6) | (1U << 8), 0U);
+  MmioRmw32 (Dwc + 0xC2C0U, (1U << 17) | (1U << 27), 0U);
+  MmioRmw32 (Dwc + 0xC11CU, (1U << 17) | (1U << 16), (1U << 17) | (1U << 16));
+  MmioRmw32 (Dwc + 0xD024U, (1U << 10), (1U << 10));
+  /* PRTCAPDIR = HOST (01 in bits 13:12) */
+  MmioRmw32 (Dwc + 0xC110U, (3U << 12), (1U << 12));
+  StallMs (20);
+
+  UINT32 UsbSts = 0xFFFFFFFFU;
+  for (UINT32 t = 0; t < 200U; t++) {
+    UsbSts = MmioRead32 (Dwc + 0x24U);
+    if ((UsbSts & (1U << 11)) == 0U) { break; }
+    StallMs (5);
+  }
+  UINT32 PipeCbcr = MmioRead32 ((UINTN)(PA_GCC + 0x39068U));
+  UINT32 SnpsId   = MmioRead32 (Dwc + 0xC120U);
+  DEBUG ((DEBUG_ERROR,
+          "ShengUsb3ColdBoot: gdsc=%08x mstr=%08x pipe=%08x ori=%u qmp=%u ps5169=%u sts=%08x id=%08x\n",
+          Gdsc, Mstr, PipeCbcr, Reverse ? 1U : 0U, QmpOk ? 1U : 0U, PsWr, UsbSts, SnpsId));
+  (VOID)PipeCbcr; (VOID)QmpOk; (VOID)PsWr; (VOID)UsbSts; (VOID)SnpsId;
 }
 
 EFI_STATUS
