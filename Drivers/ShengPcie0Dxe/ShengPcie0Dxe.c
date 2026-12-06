@@ -705,7 +705,7 @@ ShengUsb3ColdBootInit (
     gBS->Stall (10);
   }
 
-  /* 2. Enable TCSR 19.2 MHz USB2 + USB3 PHY reference clocks */
+  /* 2. Enable TCSR 38.4 MHz (xo_board 76.8 MHz / 2) USB2 + USB3 PHY reference clocks */
   MmioRmw32 ((UINTN)(PA_TCSR_CLKREF + 0x118U), 1U, 1U);
   MmioRmw32 ((UINTN)(PA_TCSR_CLKREF + 0x108U), 1U, 1U);
   gBS->Stall (200);
@@ -739,7 +739,7 @@ ShengUsb3ColdBootInit (
     }
   }
 
-  /* 3. SNPS eUSB2 HS PHY (0x088E3000, 19.2 MHz refclk, phy-snps-eusb2.c) */
+  /* 3. SNPS eUSB2 HS PHY (0x088E3000, 38.4 MHz refclk: xo_board=76.8MHz / 2 -> RPMH_CXO_CLK -> TCSR_USB2_CLKREF_EN) */
   MmioWrite32 ((UINTN)(PA_GCC + 0x12000U), 1U);
   gBS->Stall (150);
   MmioWrite32 ((UINTN)(PA_GCC + 0x12000U), 0U);
@@ -752,10 +752,10 @@ ShengUsb3ColdBootInit (
   MmioRmw32 (Eusb + 0x130U, (1U << 2), (1U << 2));
   MmioRmw32 (Eusb + 0x98U, (1U << 6), 0U);
   MmioRmw32 (Eusb + 0xB8U, (1U << 0), (1U << 0));
-  MmioRmw32 (Eusb + 0x54U, (7U << 4), 0U);
-  MmioRmw32 (Eusb + 0x5CU, 0xFFU, 0x90U);
-  MmioRmw32 (Eusb + 0x60U, 0x0FU, 0x01U);
-  MmioRmw32 (Eusb + 0x60U, 0xF0U, 0x00U);
+  MmioRmw32 (Eusb + 0x54U, (7U << 4), (4U << 4)); /* FSEL_38_4_MHZ_VAL = 0x4 */
+  MmioRmw32 (Eusb + 0x5CU, 0xFFU, 0xC8U);          /* DIV_7_0_38_4_MHZ_VAL = 0xC8 */
+  MmioRmw32 (Eusb + 0x60U, 0x0FU, 0x00U);          /* DIV_11_8_38_4_MHZ_VAL = 0x0 */
+  MmioRmw32 (Eusb + 0x60U, 0xF0U, 0x00U);          /* PLL_REF_DIV = 0x0 */
   MmioRmw32 (Eusb + 0x58U, 0xFEU, 0x00U);
   MmioRmw32 (Eusb + 0x68U, 0xFCU, (0x8U << 2));
   MmioRmw32 (Eusb + 0x68U, 0x03U, 0x01U);
