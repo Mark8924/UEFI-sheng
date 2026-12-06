@@ -10,6 +10,7 @@
 #include <Protocol/ScsiPassThruExt.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/SimpleTextIn.h>
+#include <Protocol/UfsDeviceConfig.h>
 #include <Protocol/UfsHostController.h>
 #include "ShengBootGuard.h"
 #define SHARKY_UEFI_TYPES 1
@@ -260,13 +261,62 @@ ShengPresentMenu (
   }
 }
 
-/* Reliable HyperOS boot:
+/* Switch UFS hardware attribute bBootLunEn (AttrId 0x00) to Boot LU A (1 = xbl_a on LUN1)
+ * or Boot LU B (2 = xbl_b on LUN2) via EFI_UFS_DEVICE_CONFIG_PROTOCOL, matching Qualcomm
+ * ABL / bootctrl / qbootctl ufs_set_boot_lun() 1:1. */
+STATIC EFI_STATUS
+ShengSetUfsBootLun (IN SHARKY_SLOT TargetSlot)
+{
+  EFI_STATUS  Status;
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+  UINT32      TargetVal = (TargetSlot == SharkySlotA) ? 1U : 2U;
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiUfsDeviceConfigProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR (Status) || Handles == NULL || HandleCount == 0) {
+    DEBUG ((DEBUG_ERROR, "[HYPEROS] UfsDeviceConfigProtocol not found (%r); cannot switch bBootLunEn\n", Status));
+    return EFI_NOT_FOUND;
+  }
+
+  EFI_STATUS Result = EFI_NOT_FOUND;
+  for (UINTN I = 0; I < HandleCount; I++) {
+    EFI_UFS_DEVICE_CONFIG_PROTOCOL *UfsCfg = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiUfsDeviceConfigProtocolGuid, (VOID **)&UfsCfg)) ||
+        UfsCfg == NULL || UfsCfg->RwUfsAttribute == NULL) {
+      continue;
+    }
+    UINT32 CurVal = 0U;
+    UINT32 Sz = sizeof (UINT32);
+    EFI_STATUS RdSt = UfsCfg->RwUfsAttribute (UfsCfg, TRUE, 0x00, 0, 0, (UINT8 *)&CurVal, &Sz);
+
+    UINT32 WrVal = TargetVal;
+    Sz = sizeof (UINT32);
+    EFI_STATUS WrSt = UfsCfg->RwUfsAttribute (UfsCfg, FALSE, 0x00, 0, 0, (UINT8 *)&WrVal, &Sz);
+
+    UINT32 VerifyVal = 0U;
+    Sz = sizeof (UINT32);
+    EFI_STATUS VfSt = UfsCfg->RwUfsAttribute (UfsCfg, TRUE, 0x00, 0, 0, (UINT8 *)&VerifyVal, &Sz);
+
+    DEBUG ((DEBUG_ERROR, "[HYPEROS] UFS bBootLunEn: %u(%r) -> %u(%r) verify=%u(%r)\n",
+            CurVal, RdSt, TargetVal, WrSt, VerifyVal, VfSt));
+    Result = (!EFI_ERROR (WrSt) && (!EFI_ERROR (VfSt) ? (VerifyVal == TargetVal) : TRUE))
+               ? EFI_SUCCESS
+               : (EFI_ERROR (WrSt) ? WrSt : EFI_DEVICE_ERROR);
+    break;
+  }
+
+  FreePool (Handles);
+  return Result;
+}
+
+/* Reliable HyperOS boot (1:1 Qualcomm SM8550 bootctrl / fastboot set_active):
  * 1. Inspect raw 4K-sector UFS LUN GPTs to locate LUN containing boot_a & boot_b.
  * 2. Read first 4096 bytes of boot_a & boot_b to classify UEFI-sheng vs stock HyperOS.
- * 3. If active slot is UEFI-sheng and inactive slot is stock HyperOS, atomically switch
- *    ALL *_a / *_b GPT attributes across all 4K UFS LUNs (updating Primary + Backup GPTs
- *    and CRC32s, then FlushBlocks). If active slot is already stock HyperOS (e.g.
- *    `fastboot boot UEFI-sheng.img`), leave GPT untouched.
+ * 3. If active slot is UEFI-sheng and inactive slot is stock HyperOS:
+ *    a) Swap PartitionTypeGUIDs (77036cd4-... <-> real active GUIDs) and update
+ *       *_a / *_b GPT attributes across all 4K UFS LUNs (Primary + Backup GPTs + CRC32s).
+ *    b) Update UFS hardware attribute bBootLunEn (1 = Boot LU A / xbl_a, 2 = Boot LU B / xbl_b).
+ *    If active slot is already stock HyperOS (`fastboot boot UEFI-sheng.img`), leave GPT & UFS untouched.
  * 4. Clear misc BCB ("") on LUN 0 LBA 1024 and issue PSCI SYSTEM_RESET + EfiResetCold. */
 STATIC VOID
 ShengBootHyperOs (VOID)
@@ -396,13 +446,15 @@ ShengBootHyperOs (VOID)
             St4 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
           }
           BlkIo->FlushBlocks (BlkIo);
-          DEBUG ((DEBUG_ERROR, "[HYPEROS] LUN[%u] switched %u entries -> slot %a (w=%r/%r/%r/%r)\n",
+          DEBUG ((DEBUG_ERROR, "[HYPEROS] LUN[%u] switched %u entries (TypeGUID+Attr) -> slot %a (w=%r/%r/%r/%r)\n",
                   (UINT32)I, Modified, (TargetSlot == SharkySlotA) ? "a" : "b", St1, St2, St3, St4));
           (VOID)St1;
           (VOID)St2;
           (VOID)St3;
           (VOID)St4;
         }
+        /* Switch UFS hardware bBootLunEn (1 = xbl_a on LUN1, 2 = xbl_b on LUN2) */
+        (VOID)ShengSetUfsBootLun (TargetSlot);
       }
     }
 
@@ -443,8 +495,9 @@ ShengRefreshActiveSlotABootAttrs (VOID)
 
   if (PrimHdr != NULL && BakHdr != NULL && BootHdrBuf != NULL && Entries != NULL) {
     BOOLEAN NeedRefresh = FALSE;
+    SHARKY_SLOT RefreshSlot = SharkySlotNone;
 
-    /* Pass 1: Confirm slot A is active, holds UEFI-sheng, and needs tries/successful refresh */
+    /* Pass 1: Confirm active slot (A or B) holds UEFI-sheng and needs tries/successful refresh */
     for (UINTN I = 0; I < HandleCount; I++) {
       EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
       if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
@@ -477,21 +530,23 @@ ShengRefreshActiveSlotABootAttrs (VOID)
         continue;
       }
       SHARKY_SLOT ActiveSlot = SharkyDetectActiveSlot (BootA.Attributes, BootB.Attributes);
-      SHARKY_BOOTIMG_KIND KindA = SharkyBootImgUnknown;
-      if (ActiveSlot == SharkySlotA && BootA.StartLba > 0ULL && BootA.StartLba <= BlkIo->Media->LastBlock &&
-          !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, BootA.StartLba, SHARKY_GPT_SECTOR_SIZE, BootHdrBuf))) {
-        KindA = SharkyClassifyBootHeader (BootHdrBuf);
+      SHARKY_GPT_BOOT_INFO *ActiveBoot = (ActiveSlot == SharkySlotB) ? &BootB : &BootA;
+      SHARKY_BOOTIMG_KIND ActiveKind = SharkyBootImgUnknown;
+      if (ActiveBoot->StartLba > 0ULL && ActiveBoot->StartLba <= BlkIo->Media->LastBlock &&
+          !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, ActiveBoot->StartLba, SHARKY_GPT_SECTOR_SIZE, BootHdrBuf))) {
+        ActiveKind = SharkyClassifyBootHeader (BootHdrBuf);
       }
-      if (SharkyShouldRefreshActiveSlotA (ActiveSlot, BootA.Attributes, KindA)) {
+      if (SharkyShouldRefreshActiveUefiSlot (ActiveSlot, ActiveBoot->Attributes, ActiveKind)) {
         NeedRefresh = TRUE;
-        DEBUG ((DEBUG_ERROR, "[SLOT-GUARD] boot_a attr=0x%016llx -> refreshing active slot A (tries=7, ok=1)\n",
-                BootA.Attributes));
+        RefreshSlot = ActiveSlot;
+        DEBUG ((DEBUG_ERROR, "[SLOT-GUARD] boot_%a attr=0x%016llx -> refreshing active slot (tries=7, ok=1)\n",
+                (ActiveSlot == SharkySlotB) ? "b" : "a", ActiveBoot->Attributes));
       }
       break;
     }
 
-    /* Pass 2: Refresh ONLY *_a entries across 4K UFS LUNs (Primary + Backup GPT) */
-    if (NeedRefresh) {
+    /* Pass 2: Refresh ONLY active UEFI slot entries across 4K UFS LUNs (Primary + Backup GPT) */
+    if (NeedRefresh && (RefreshSlot == SharkySlotA || RefreshSlot == SharkySlotB)) {
       for (UINTN I = 0; I < HandleCount; I++) {
         EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
         if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
@@ -529,11 +584,12 @@ ShengRefreshActiveSlotABootAttrs (VOID)
           }
         }
 
-        UINT32 Modified = SharkyRefreshSlotAGptLunInPlace (
+        UINT32 Modified = SharkyRefreshSlotGptLunInPlace (
                             PrimHdr,
                             Entries,
                             Npe,
-                            BakValid ? BakHdr : NULL
+                            BakValid ? BakHdr : NULL,
+                            RefreshSlot
                             );
         if (Modified == 0U) {
           continue;
@@ -548,8 +604,8 @@ ShengRefreshActiveSlotABootAttrs (VOID)
           St4 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
         }
         BlkIo->FlushBlocks (BlkIo);
-        DEBUG ((DEBUG_ERROR, "[SLOT-GUARD] LUN[%u] refreshed %u slot_a entries (w=%r/%r/%r/%r)\n",
-                (UINT32)I, Modified, St1, St2, St3, St4));
+        DEBUG ((DEBUG_ERROR, "[SLOT-GUARD] LUN[%u] refreshed %u slot_%a entries (w=%r/%r/%r/%r)\n",
+                (UINT32)I, Modified, (RefreshSlot == SharkySlotB) ? "b" : "a", St1, St2, St3, St4));
         (VOID)St1; (VOID)St2; (VOID)St3; (VOID)St4;
       }
     }

@@ -42,6 +42,43 @@ typedef size_t   sharky_usize;
 #define SHARKY_GPT_ATTR_TARGET_SLOT  0x007F000000000000ULL /* prio=3 | active=1 | tries=7 | ok=1 */
 #define SHARKY_GPT_ATTR_OLD_SLOT     0x007A000000000000ULL /* prio=2 | active=0 | tries=7 | ok=1 */
 
+/* Qualcomm inactive A/B slot PartitionTypeGUID (77036cd4-03d5-42bb-8ed1-37e5a88baa34).
+ * XBL & ABL locate active firmware/boot partitions (aop/tz/hyp/abl/boot/vbmeta/...) by
+ * PartitionTypeGUID, tagging the inactive slot's entries with this GUID. Switching slots
+ * MUST swap PartitionTypeGUIDs between paired *_a / *_b entries AND update UFS bBootLunEn! */
+static inline sharky_u32
+SharkyGuidEquals (const sharky_u8 *A, const sharky_u8 *B)
+{
+  sharky_u32 Diff = 0u;
+  for (sharky_u32 i = 0u; i < 16u; i++) {
+    Diff |= (sharky_u32)(A[i] ^ B[i]);
+  }
+  return (Diff == 0u) ? 1u : 0u;
+}
+
+static inline sharky_u32
+SharkyGuidIsInactiveSlot (const sharky_u8 *Guid16)
+{
+  static const sharky_u8 kInactiveGuid[16] = {
+    0xd4u, 0x6cu, 0x03u, 0x77u, /* 77036cd4 LE */
+    0xd5u, 0x03u,               /* 03d5 LE */
+    0xbbu, 0x42u,               /* 42bb LE */
+    0x8eu, 0xd1u,               /* 8ed1 BE */
+    0x37u, 0xe5u, 0xa8u, 0x8bu, 0xaau, 0x34u
+  };
+  return SharkyGuidEquals (Guid16, kInactiveGuid);
+}
+
+static inline void
+SharkySwapTypeGuid16 (sharky_u8 *EntryA, sharky_u8 *EntryB)
+{
+  for (sharky_u32 i = 0u; i < 16u; i++) {
+    sharky_u8 Tmp = EntryA[i];
+    EntryA[i] = EntryB[i];
+    EntryB[i] = Tmp;
+  }
+}
+
 #define SHARKY_GPT_SECTOR_SIZE       4096u
 #define SHARKY_GPT_ENTRY_SIZE        128u
 #define SHARKY_GPT_MAX_ENTRIES       256u
@@ -388,12 +425,44 @@ SharkyDecideHyperOsSlotSwitch (
   return SharkySwitchNoAction;
 }
 
-/* Apply A/B active slot switch in-place on a LUN's Primary GPT Header,
- * Partition Entry Array, and optional Backup GPT Header.
+static inline sharky_u32
+SharkyGptEntriesAreAbPair (const sharky_u8 *EntryA, const sharky_u8 *EntryB)
+{
+  if (SharkyGptEntrySlot (EntryA) != SharkySlotA ||
+      SharkyGptEntrySlot (EntryB) != SharkySlotB) {
+    return 0u;
+  }
+  sharky_u32 LenA = 0u, LenB = 0u;
+  while (LenA < 36u && SharkyReadLe16 (EntryA + 56u + LenA * 2u) != 0u) {
+    LenA++;
+  }
+  while (LenB < 36u && SharkyReadLe16 (EntryB + 56u + LenB * 2u) != 0u) {
+    LenB++;
+  }
+  if (LenA != LenB || LenA < 3u) {
+    return 0u;
+  }
+  for (sharky_u32 i = 0u; i + 2u < LenA; i++) {
+    if (SharkyReadLe16 (EntryA + 56u + i * 2u) != SharkyReadLe16 (EntryB + 56u + i * 2u)) {
+      return 0u;
+    }
+  }
+  return 1u;
+}
+
+/* Apply 1:1 Qualcomm ABL / bootctrl A/B active slot switch in-place on a LUN's
+ * Primary GPT Header, Partition Entry Array, and optional Backup GPT Header:
+ *   1. For every paired <name>_a / <name>_b on the same LUN (LUN4 & LUN0),
+ *      swap PartitionTypeGUID (bytes 0..15) onto TargetSlot if TargetSlot
+ *      currently holds Qualcomm's inactive GUID (77036cd4-03d5-42bb-8ed1-37e5a88baa34)
+ *      or if the non-target slot currently holds the ACTIVE_BIT (idempotent!).
+ *   2. Update A/B GPT attributes (bits 55:48): TargetSlot -> 0x7F (prio=3,
+ *      active=1, tries=7, ok=1); OldSlot -> 0x7A (prio=2, active=0, tries=7, ok=1),
+ *      preserving bits 63:56 and bits 47:0.
+ *   3. Recompute PartitionEntryArrayCRC32 and HeaderCRC32 on BOTH Primary & Backup.
  *
  * Returns the number of *_a / *_b GPT entries updated (0 = LUN had no A/B entries
  * and MUST NOT be written back).
- * Recomputes PartitionEntryArrayCRC32 and HeaderCRC32 on BOTH Primary and Backup headers!
  */
 static inline sharky_u32
 SharkySwitchGptLunSlotInPlace (
@@ -416,6 +485,34 @@ SharkySwitchGptLunSlotInPlace (
     return 0u;
   }
 
+  /* Pass 1: Swap PartitionTypeGUIDs between paired <base>_a and <base>_b on this LUN
+   * (1:1 Qualcomm bootctrl/gpt-utils parity — MUST happen BEFORE overwriting ACTIVE_BIT!). */
+  for (sharky_u32 i = 0u; i < Npe; i++) {
+    sharky_u8 *EA = Entries + (sharky_usize)i * SHARKY_GPT_ENTRY_SIZE;
+    if (SharkyGptEntrySlot (EA) != SharkySlotA) {
+      continue;
+    }
+    for (sharky_u32 j = 0u; j < Npe; j++) {
+      sharky_u8 *EB = Entries + (sharky_usize)j * SHARKY_GPT_ENTRY_SIZE;
+      if (!SharkyGptEntriesAreAbPair (EA, EB)) {
+        continue;
+      }
+      sharky_u8 *ETarget = (TargetSlot == SharkySlotA) ? EA : EB;
+      sharky_u8 *EOld    = (TargetSlot == SharkySlotA) ? EB : EA;
+      if (!SharkyGuidEquals (ETarget, EOld)) {
+        sharky_u32 TgtInact = SharkyGuidIsInactiveSlot (ETarget);
+        sharky_u32 OldInact = SharkyGuidIsInactiveSlot (EOld);
+        sharky_u32 OldAct   = ((SharkyReadLe64 (EOld + 48u) & SHARKY_GPT_ATTR_ACTIVE_BIT) != 0ULL) ? 1u : 0u;
+        sharky_u32 TgtAct   = ((SharkyReadLe64 (ETarget + 48u) & SHARKY_GPT_ATTR_ACTIVE_BIT) != 0ULL) ? 1u : 0u;
+        if ((TgtInact && !OldInact) || (!TgtInact && !OldInact && OldAct && !TgtAct)) {
+          SharkySwapTypeGuid16 (ETarget, EOld);
+        }
+      }
+      break;
+    }
+  }
+
+  /* Pass 2: Update A/B GPT attributes (bits 55:48) across all *_a / *_b entries on this LUN */
   sharky_u32 Modified = 0u;
   for (sharky_u32 i = 0u; i < Npe; i++) {
     sharky_u8 *E = Entries + (sharky_usize)i * SHARKY_GPT_ENTRY_SIZE;
@@ -470,11 +567,24 @@ SharkySwitchGptLunSlotInPlace (
   return Modified;
 }
 
-/* Return 1 ONLY when slot A is active, boot_a holds UEFI-sheng (NOT HyperOS),
- * and boot_a's A/B attributes do not yet have prio=3|active=1|tries=7|ok=1.
+/* Return 1 ONLY when the active slot (A or B) holds UEFI-sheng (NOT HyperOS),
+ * and its boot_a/boot_b A/B attributes do not yet have prio=3|active=1|tries=7|ok=1.
  * Prevents Qualcomm ABL from decrementing tries_remaining to 0 after 7 Windows
  * reboots (since Windows does not run Android bootctrl markBootSuccessful).
- * Steady-state boots return 0 so zero UFS writes occur. NEVER touches slot B. */
+ * Steady-state boots return 0 so zero UFS writes occur. NEVER touches the other slot. */
+static inline sharky_u32
+SharkyShouldRefreshActiveUefiSlot (
+  SHARKY_SLOT         ActiveSlot,
+  sharky_u64          ActiveBootAttr,
+  SHARKY_BOOTIMG_KIND ActiveBootKind
+  )
+{
+  if ((ActiveSlot != SharkySlotA && ActiveSlot != SharkySlotB) || ActiveBootKind != SharkyBootImgUefi) {
+    return 0u;
+  }
+  return ((ActiveBootAttr & SHARKY_GPT_ATTR_AB_MASK) != SHARKY_GPT_ATTR_TARGET_SLOT) ? 1u : 0u;
+}
+
 static inline sharky_u32
 SharkyShouldRefreshActiveSlotA (
   SHARKY_SLOT         ActiveSlot,
@@ -482,25 +592,29 @@ SharkyShouldRefreshActiveSlotA (
   SHARKY_BOOTIMG_KIND BootAKind
   )
 {
-  if (ActiveSlot != SharkySlotA || BootAKind != SharkyBootImgUefi) {
+  if (ActiveSlot != SharkySlotA) {
     return 0u;
   }
-  return ((BootAAttr & SHARKY_GPT_ATTR_AB_MASK) != SHARKY_GPT_ATTR_TARGET_SLOT) ? 1u : 0u;
+  return SharkyShouldRefreshActiveUefiSlot (ActiveSlot, BootAAttr, BootAKind);
 }
 
-/* Refresh ONLY *_a partition attributes to SHARKY_GPT_ATTR_TARGET_SLOT
+/* Refresh ONLY TargetSlot's (*_a or *_b) partition attributes to SHARKY_GPT_ATTR_TARGET_SLOT
  * (prio=3 | active=1 | tries=7 | successful=1 | unbootable=0) on a single LUN,
- * leaving ALL *_b and non-slotted entries completely untouched.
+ * leaving ALL other-slot and non-slotted entries completely untouched (zero GUID swaps).
  * Returns number of modified entries (0 = already clean -> skip disk write). */
 static inline sharky_u32
-SharkyRefreshSlotAGptLunInPlace (
+SharkyRefreshSlotGptLunInPlace (
   sharky_u8  *PrimHdr,
   sharky_u8  *Entries,
   sharky_u32  Npe,
-  sharky_u8  *BakHdr
+  sharky_u8  *BakHdr,
+  SHARKY_SLOT TargetSlot
   )
 {
   if (PrimHdr == NULL || Entries == NULL || Npe == 0u || Npe > SHARKY_GPT_MAX_ENTRIES) {
+    return 0u;
+  }
+  if (TargetSlot != SharkySlotA && TargetSlot != SharkySlotB) {
     return 0u;
   }
   sharky_u32 PrimHsz = SharkyReadLe32 (PrimHdr + 12u);
@@ -511,7 +625,7 @@ SharkyRefreshSlotAGptLunInPlace (
   sharky_u32 Modified = 0u;
   for (sharky_u32 i = 0u; i < Npe; i++) {
     sharky_u8 *E = Entries + (sharky_usize)i * SHARKY_GPT_ENTRY_SIZE;
-    if (SharkyGptEntrySlot (E) != SharkySlotA) {
+    if (SharkyGptEntrySlot (E) != TargetSlot) {
       continue;
     }
     sharky_u64 Attr = SharkyReadLe64 (E + 48u);
@@ -552,6 +666,17 @@ SharkyRefreshSlotAGptLunInPlace (
   }
 
   return Modified;
+}
+
+static inline sharky_u32
+SharkyRefreshSlotAGptLunInPlace (
+  sharky_u8  *PrimHdr,
+  sharky_u8  *Entries,
+  sharky_u32  Npe,
+  sharky_u8  *BakHdr
+  )
+{
+  return SharkyRefreshSlotGptLunInPlace (PrimHdr, Entries, Npe, BakHdr, SharkySlotA);
 }
 
 #endif /* SHARKY_SLOT_CORE_H */

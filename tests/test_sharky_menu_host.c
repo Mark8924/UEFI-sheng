@@ -343,6 +343,89 @@ TestSlotSwitching (void)
   assert (SharkyShouldRefreshActiveSlotA (SharkySlotA, BootA.Attributes, SharkyBootImgUefi) == 0u);
   assert (SharkyRefreshSlotAGptLunInPlace (Lun4.Sectors[1], Lun4.Sectors[2], Npe, Lun4.Sectors[AltLba]) == 0u);
   printf ("[PASS] boot_a retry-count auto-refresh (tries/ok refresh, boot_b untouched, steady-state zero-write)\n");
+
+  /* Scenario E: 1:1 Qualcomm SM8550 LUN4 PartitionTypeGUID swap (77036cd4-... <-> real active GUID)
+   * Reproduces exact HyperOS 4.0.2.0 / fastboot set_active b state -> switch back to Slot A -> idempotency -> round-trip B */
+  static const uint8_t kInactiveGuid[16] = {
+    0xd4, 0x6c, 0x03, 0x77, 0xd5, 0x03, 0xbb, 0x42,
+    0x8e, 0xd1, 0x37, 0xe5, 0xa8, 0x8b, 0xaa, 0x34
+  };
+  static const uint8_t kBootGuid[16] = {
+    0x86, 0x7f, 0x11, 0x20, 0x85, 0xe9, 0x57, 0x43,
+    0xb9, 0xee, 0x37, 0x4b, 0xc1, 0xd8, 0x48, 0x7d
+  };
+  static const uint8_t kAblGuid[16] = {
+    0xa1, 0x28, 0x69, 0xbd, 0xe0, 0x4c, 0x38, 0xa0,
+    0x4f, 0x3a, 0x14, 0x95, 0xe3, 0xed, 0xdf, 0xfb
+  };
+  static const uint8_t kUefiActGuid[16] = {
+    0xcd, 0xfd, 0x0f, 0x40, 0xe0, 0x22, 0xe7, 0x47,
+    0x9a, 0x23, 0xf1, 0x6e, 0xd9, 0x38, 0x23, 0x88
+  };
+  static const uint8_t kUefiInactGuid[16] = {
+    0x5b, 0x4b, 0x23, 0x9f, 0xfb, 0x0e, 0x13, 0x43,
+    0x8e, 0x4c, 0x0a, 0xf1, 0xf6, 0x05, 0x53, 0x6b
+  };
+  static const uint8_t kInitBootGuid[16] = {
+    0xf7, 0xf3, 0xb0, 0xe5, 0x06, 0x66, 0xda, 0x43,
+    0xbc, 0xe1, 0x84, 0xdc, 0x0a, 0x23, 0x9d, 0xdd
+  };
+
+  memset (E4, 0, sizeof (E4));
+  /* Simulate post-`fastboot set_active b`: *_b has active GUIDs + 0x7F; *_a has 77036cd4-... + inactive attr */
+  SetGptEntry (E4, 0u, "uefi_a",      10u, 11u, 0x1000000000000000ULL);
+  SetGptEntry (E4, 1u, "abl_a",       12u, 13u, 0x1000000000000000ULL);
+  SetGptEntry (E4, 2u, "boot_a",      16u, 19u, 0x003a000000000000ULL);
+  SetGptEntry (E4, 3u, "init_boot_a", 20u, 21u, 0x0000000000000000ULL);
+  SetGptEntry (E4, 4u, "uefi_b",      22u, 23u, 0x107f000000000000ULL);
+  SetGptEntry (E4, 5u, "abl_b",       24u, 25u, 0x107f000000000000ULL);
+  SetGptEntry (E4, 6u, "boot_b",      26u, 29u, 0x007f000000000000ULL);
+  SetGptEntry (E4, 7u, "init_boot_b", 30u, 31u, 0x007f000000000000ULL);
+  memcpy (E4 + 0u * 128u, kUefiInactGuid, 16u);
+  memcpy (E4 + 1u * 128u, kInactiveGuid,  16u);
+  memcpy (E4 + 2u * 128u, kInactiveGuid,  16u);
+  memcpy (E4 + 3u * 128u, kInitBootGuid,  16u);
+  memcpy (E4 + 4u * 128u, kUefiActGuid,   16u);
+  memcpy (E4 + 5u * 128u, kAblGuid,       16u);
+  memcpy (E4 + 6u * 128u, kBootGuid,      16u);
+  memcpy (E4 + 7u * 128u, kInitBootGuid,  16u);
+  BuildSynthGpt (&Lun4, E4, Npe);
+
+  /* Switch Slot B -> Slot A: ALL real TypeGUIDs must move onto *_a, inactive GUIDs onto *_b! */
+  Mod4 = SharkySwitchGptLunSlotInPlace (Lun4.Sectors[1], Lun4.Sectors[2], Npe, Lun4.Sectors[AltLba], SharkySlotA);
+  assert (Mod4 == 8u);
+  memcpy (Lun4.Sectors[BakPelba], Lun4.Sectors[2], 2u * SHARKY_GPT_SECTOR_SIZE);
+  assert (SharkyValidateGptPrimary (Lun4.Sectors[1], Lun4.Sectors[2], NULL, NULL, NULL, NULL));
+  assert (SharkyValidateGptBackup (Lun4.Sectors[AltLba], AltLba, Pelba, 2ULL, Npe, NULL));
+  assert (memcmp (Lun4.Sectors[2] + 0u * 128u, kUefiActGuid,   16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 1u * 128u, kAblGuid,       16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 2u * 128u, kBootGuid,      16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 3u * 128u, kInitBootGuid,  16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 4u * 128u, kUefiInactGuid, 16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 5u * 128u, kInactiveGuid,  16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 6u * 128u, kInactiveGuid,  16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 7u * 128u, kInitBootGuid,  16u) == 0);
+  assert (SharkyReadLe64 (Lun4.Sectors[2] + 0u * 128u + 48u) == 0x107f000000000000ULL);
+  assert (SharkyReadLe64 (Lun4.Sectors[2] + 2u * 128u + 48u) == 0x007f000000000000ULL);
+  assert (SharkyReadLe64 (Lun4.Sectors[2] + 6u * 128u + 48u) == 0x007a000000000000ULL);
+
+  /* Idempotency check: calling switch-to-A a second time MUST NOT un-swap TypeGUIDs! */
+  Mod4 = SharkySwitchGptLunSlotInPlace (Lun4.Sectors[1], Lun4.Sectors[2], Npe, Lun4.Sectors[AltLba], SharkySlotA);
+  assert (Mod4 == 8u);
+  assert (memcmp (Lun4.Sectors[2] + 2u * 128u, kBootGuid,     16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 6u * 128u, kInactiveGuid, 16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 0u * 128u, kUefiActGuid,  16u) == 0);
+
+  /* Round-trip Slot A -> Slot B: TypeGUIDs swap cleanly back to *_b! */
+  Mod4 = SharkySwitchGptLunSlotInPlace (Lun4.Sectors[1], Lun4.Sectors[2], Npe, Lun4.Sectors[AltLba], SharkySlotB);
+  assert (Mod4 == 8u);
+  assert (memcmp (Lun4.Sectors[2] + 0u * 128u, kUefiInactGuid, 16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 1u * 128u, kInactiveGuid,  16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 2u * 128u, kInactiveGuid,  16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 4u * 128u, kUefiActGuid,   16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 5u * 128u, kAblGuid,       16u) == 0);
+  assert (memcmp (Lun4.Sectors[2] + 6u * 128u, kBootGuid,      16u) == 0);
+  printf ("[PASS] Qualcomm SM8550 77036cd4 PartitionTypeGUID swap + idempotency + B->A->B round-trip\n");
 }
 
 int

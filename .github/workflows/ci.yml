@@ -364,8 +364,10 @@ jobs:
           elif "CacheMaintenanceLib" not in itxt:
               itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  CacheMaintenanceLib\n", 1)
           if "gEfiSimpleFileSystemProtocolGuid" not in itxt:
-              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n"
+              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n  gEfiUfsDeviceConfigProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n"
           else:
+              if "gEfiUfsDeviceConfigProtocolGuid" not in itxt:
+                  itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiUfsDeviceConfigProtocolGuid\n", 1)
               if "gEfiSimpleTextInProtocolGuid" not in itxt:
                   itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n", 1)
               if "gEfiGraphicsOutputProtocolGuid" not in itxt:
