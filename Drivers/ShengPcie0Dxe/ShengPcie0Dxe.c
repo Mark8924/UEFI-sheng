@@ -710,6 +710,35 @@ ShengUsb3ColdBootInit (
   MmioRmw32 ((UINTN)(PA_TCSR_CLKREF + 0x108U), 1U, 1U);
   gBS->Stall (200);
 
+  /* 2b. PM8550B eUSB2 Repeater (SPMI v7 PPID 0x7FD, APPS-owned APID) Host-mode init
+   * per mainline phy-qcom-eusb2-repeater.c before SNPS eUSB2 HS PHY bring-up. */
+  {
+    UINT32 Ver   = MmioRead32 ((UINTN)PA_SPMI_CORE);
+    UINT32 Apids = MmioRead32 ((UINTN)(PA_SPMI_CORE + 0x04U)) & 0x7FFU;
+    INT32  RptrApid = -1;
+    if ((Ver & 0xF0000000U) == 0x70000000U && Apids > 0U && Apids <= 1024U) {
+      for (UINT32 i = 0; i < Apids; i++) {
+        UINT32 m = MmioRead32 ((UINTN)(PA_SPMI_CORE + 0x2000U + 4U * i));
+        if (!m || (((m >> 8) & 0xFFFU) != 0x7FDU)) { continue; }
+        if ((MmioRead32 ((UINTN)(PA_SPMI_CNFG + 4U * i)) & 7U) == 0U) { RptrApid = (INT32)i; break; }
+      }
+    }
+    if (RptrApid >= 0) {
+      SpmiChnWr8 ((UINT32)RptrApid, 0x46U, 0x80U); /* EUSB2_EN_CTL1: RPTR_EN */
+      SpmiChnWr8 ((UINT32)RptrApid, 0x51U, 0x08U); /* EUSB2_TUNE_IUSB2 */
+      SpmiChnWr8 ((UINT32)RptrApid, 0x54U, 0x03U); /* EUSB2_TUNE_SQUELCH_U */
+      SpmiChnWr8 ((UINT32)RptrApid, 0x57U, 0x05U); /* EUSB2_TUNE_USB2_PREEM */
+      for (UINT32 t = 0; t < 20U; t++) {
+        UINT8 St = 0;
+        if (SpmiObsRd8 ((UINT32)RptrApid, 0x08U, &St) && (St & 0x80U)) { break; }
+        gBS->Stall (50);
+      }
+      /* PHY_MODE_USB_HOST workaround: force 19.2 MHz clock enabled */
+      SpmiChnWr8 ((UINT32)RptrApid, 0xE8U, 0x40U); /* EUSB2_FORCE_EN_5: F_CLK_19P2M_EN */
+      SpmiChnWr8 ((UINT32)RptrApid, 0xEDU, 0x40U); /* EUSB2_FORCE_VAL_5: V_CLK_19P2M_EN */
+    }
+  }
+
   /* 3. SNPS eUSB2 HS PHY (0x088E3000, 19.2 MHz refclk, phy-snps-eusb2.c) */
   MmioWrite32 ((UINTN)(PA_GCC + 0x12000U), 1U);
   gBS->Stall (150);
@@ -808,6 +837,7 @@ ShengUsb3ColdBootInit (
 
   /* 6. QSCRATCH + DWC3 core soft reset in Host mode with SM8550 PHY quirks */
   MmioRmw32 ((UINTN)(PA_USB0_QSCRATCH + 0x08U), (1U << 0) | (1U << 3) | (1U << 8), 0U);
+  MmioRmw32 ((UINTN)(PA_USB0_QSCRATCH + 0x10U), (1U << 20) | (1U << 28), 0U); /* Clear HS VBUS SW override in Host mode */
   UINTN Dwc = (UINTN)PA_USB0_DWC3;
   MmioRmw32 (Dwc + 0xC110U, (1U << 11), (1U << 11));
   MmioRmw32 (Dwc + 0xC200U, (1U << 31), (1U << 31));
