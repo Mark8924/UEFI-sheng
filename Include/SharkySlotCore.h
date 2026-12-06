@@ -379,7 +379,7 @@ SharkyDetectActiveSlot (sharky_u64 AttrA, sharky_u64 AttrB)
   return (PrioB > PrioA) ? SharkySlotB : SharkySlotA;
 }
 
-/* Classify first 4096 bytes of a boot_a/boot_b partition (Android Boot Image v4). */
+/* Classify first 4096 bytes of a boot_a/boot_b partition (Android Boot Image v0..v4). */
 static inline SHARKY_BOOTIMG_KIND
 SharkyClassifyBootHeader (const sharky_u8 *Hdr)
 {
@@ -392,8 +392,10 @@ SharkyClassifyBootHeader (const sharky_u8 *Hdr)
       return SharkyBootImgUnknown;
     }
   }
+  sharky_u32 HeaderVer   = SharkyReadLe32 (Hdr + 40u);
   sharky_u32 KernelSize  = SharkyReadLe32 (Hdr + 8u);
-  sharky_u32 RamdiskSize = SharkyReadLe32 (Hdr + 12u);
+  /* v0/v1/v2 store kernel_addr at +12 and ramdisk_size at +16; v3/v4 store ramdisk_size at +12. */
+  sharky_u32 RamdiskSize = (HeaderVer <= 2u) ? SharkyReadLe32 (Hdr + 16u) : SharkyReadLe32 (Hdr + 12u);
 
   if (KernelSize > 0u && KernelSize < SHARKY_UEFI_MAX_KERNEL_SIZE && RamdiskSize == 0u) {
     return SharkyBootImgUefi;
