@@ -109,12 +109,16 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
             Name (_CRS, ResourceTemplate ()  // _CRS: Current Resource Settings
             {
                 Memory32Fixed (ReadWrite,
-                    0x00A90000,         // Address Base
+                    0x00A90000,         // Address Base (QUP1 SE4 / spi4)
                     0x00004000,         // Address Length
                     )
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, )
                 {
-                    0x000000F0,
+                    0x000000F0,         // TLMM summary GPIO 25 touch IRQ (GIC_SPI 208 + 32 = 240)
+                }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
+                {
+                    0x00000185,         // QUP1 SE4 (spi4@0xa90000) GIC_SPI 357 + 32 = 389 (sm8550.dtsi)
                 }
             })
         }
