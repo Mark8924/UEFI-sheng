@@ -4,9 +4,9 @@ FD_BASE ?= 0xA7100000
 FD_SIZE ?= 0x00300000
 
 CROSS_COMPILE ?= aarch64-linux-gnu-
-CC      ?= $(CROSS_COMPILE)gcc
-OBJCOPY ?= $(CROSS_COMPILE)objcopy
-OBJDUMP ?= $(CROSS_COMPILE)objdump
+AARCH64_CC      ?= $(CROSS_COMPILE)gcc
+AARCH64_OBJCOPY ?= $(CROSS_COMPILE)objcopy
+AARCH64_OBJDUMP ?= $(CROSS_COMPILE)objdump
 
 CFLAGS := -DFD_BASE=$(FD_BASE) -DFD_SIZE=$(FD_SIZE) -nostdlib -nostdinc -Wl,-e,_Head -Wl,-Ttext=0x0 -Wl,--build-id=none
 
@@ -15,13 +15,13 @@ CFLAGS := -DFD_BASE=$(FD_BASE) -DFD_SIZE=$(FD_SIZE) -nostdlib -nostdinc -Wl,-e,_
 all: BootShim.Dualboot.bin
 
 BootShim.Dualboot.elf: BootShim.Dualboot.S
-	$(CC) $(CFLAGS) -o $@ $<
+	$(AARCH64_CC) $(CFLAGS) -o $@ $<
 
 BootShim.Dualboot.bin: BootShim.Dualboot.elf
-	$(OBJCOPY) -O binary $< $@
+	$(AARCH64_OBJCOPY) -O binary $< $@
 
 dump: BootShim.Dualboot.elf
-	$(OBJDUMP) -d -s $<
+	$(AARCH64_OBJDUMP) -d -s $<
 
 clean:
 	rm -f BootShim.Dualboot.elf BootShim.Dualboot.bin
