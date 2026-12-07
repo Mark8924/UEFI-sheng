@@ -8,7 +8,7 @@ AARCH64_CC      ?= $(CROSS_COMPILE)gcc
 AARCH64_OBJCOPY ?= $(CROSS_COMPILE)objcopy
 AARCH64_OBJDUMP ?= $(CROSS_COMPILE)objdump
 
-CFLAGS := -DFD_BASE=$(FD_BASE) -DFD_SIZE=$(FD_SIZE) -nostdlib -nostdinc -Wl,-e,_Head -Wl,-Ttext=0x0 -Wl,--build-id=none
+CFLAGS := -DFD_BASE=$(FD_BASE) -DFD_SIZE=$(FD_SIZE) -nostdlib -nostdinc -no-pie -Wl,-N -Wl,-e,_Head -Wl,-Ttext=0x0 -Wl,--build-id=none
 
 .PHONY: all clean dump
 
