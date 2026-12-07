@@ -50,6 +50,8 @@ PY
 export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
 mkdir -p /winuefi/out_local
 make -C /work/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x00300000
+make -C /winuefi/BootShim FD_BASE=0xA7100000 FD_SIZE=0x00300000
+cp /winuefi/BootShim/BootShim.Dualboot.bin /winuefi/out_local/BootShim.Dualboot.bin
 
 # 1. Clean shengPkg + patched library objects to prevent stale mtime bugs, then build Daily UEFI-sheng.img
 rm -rf /work/Build/shengPkg/DEBUG_CLANGPDB/AARCH64/shengPkg \

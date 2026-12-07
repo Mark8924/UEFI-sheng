@@ -428,6 +428,102 @@ TestSlotSwitching (void)
   printf ("[PASS] Qualcomm SM8550 77036cd4 PartitionTypeGUID swap + idempotency + B->A->B round-trip\n");
 }
 
+static void
+TestSingleSlotDualbootAndMultiOs (void)
+{
+  /* 1. Single-slot Dualboot Boot Image classification (Page 0 v4 header + Page 1 BootShim.Dualboot) */
+  uint8_t Page0[SHARKY_GPT_SECTOR_SIZE];
+  uint8_t Page1[SHARKY_GPT_SECTOR_SIZE];
+  memset (Page0, 0, sizeof (Page0));
+  memset (Page1, 0, sizeof (Page1));
+  memcpy (Page0, "ANDROID!", 8u);
+  SharkyWriteLe32 (Page0 + 8u,  47577600u + 0x00300000u); /* Stock HyperOS kernel + 3 MiB UEFI FD */
+  SharkyWriteLe32 (Page0 + 12u, 0u);
+  SharkyWriteLe32 (Page0 + 20u, 1584u);
+  SharkyWriteLe32 (Page0 + 40u, 4u); /* header_version = 4 */
+
+  /* Plain stock HyperOS kernel page 1 (real sheng boot_b layout: MZ + b + ARMd + PE\0\0) */
+  Page1[0] = 0x4Du; Page1[1] = 0x5Au; Page1[2] = 0x40u; Page1[3] = 0xFAu;
+  SharkyWriteLe32 (Page1 + 4u, 0x14A1FFFFu);
+  memcpy (Page1 + 0x38u, "ARM\x64", 4u);
+  memcpy (Page1 + 0x40u, "PE\0\0", 4u);
+  assert (SharkyClassifyBootImage (Page0, Page1) == SharkyBootImgHyperOs);
+
+  /* Patched BootShim.Dualboot page 1 ("ARM\x64" at +0x38, "EDK2-MSM" at +0x40) */
+  memcpy (Page1 + 0x40u, "EDK2-MSM", 8u);
+  memcpy (Page1 + 0x60u, "SHKYDB01", 8u);
+  assert (SharkyClassifyBootImage (Page0, Page1) == SharkyBootImgDualboot);
+
+  /* Qualcomm UNCOMPRESSED_IMG wrapper variant (+0x14 shift) */
+  uint8_t Page1Unc[SHARKY_GPT_SECTOR_SIZE];
+  memset (Page1Unc, 0, sizeof (Page1Unc));
+  memcpy (Page1Unc, "UNCOMPRESSED_IMG", 16u);
+  memcpy (Page1Unc + 0x14u + 0x38u, "ARM\x64", 4u);
+  memcpy (Page1Unc + 0x14u + 0x40u, "EDK2-MSM", 8u);
+  assert (SharkyClassifyBootImage (Page0, Page1Unc) == SharkyBootImgDualboot);
+
+  /* Standalone UEFI-only image (<8 MiB, no EDK2-MSM) */
+  SharkyWriteLe32 (Page0 + 8u, 787440u);
+  memset (Page1, 0, sizeof (Page1));
+  assert (SharkyClassifyBootImage (Page0, Page1) == SharkyBootImgUefi);
+
+  /* 2. Decision matrix: Single-slot Dualboot ALWAYS uses warm reboot in SAME slot (ZERO GPT/UFS writes!) */
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgHyperOs) == SharkySwitchWarmDualboot);
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotB, SharkyBootImgHyperOs, SharkyBootImgDualboot) == SharkySwitchWarmDualboot);
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgUnknown) == SharkySwitchWarmDualboot);
+  /* Legacy dual-slot fallback still works seamlessly */
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotA, SharkyBootImgUefi, SharkyBootImgHyperOs) == SharkySwitchToSlotB);
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotB, SharkyBootImgHyperOs, SharkyBootImgUefi) == SharkySwitchToSlotA);
+
+  /* 3. Active slot tries_remaining refresh guard covers BOTH Dualboot and legacy UEFI */
+  assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, 0x001F000000000000ULL, SharkyBootImgDualboot) == 1u);
+  assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotB, 0x0037000000000000ULL, SharkyBootImgDualboot) == 1u);
+  assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, SHARKY_GPT_ATTR_TARGET_SLOT, SharkyBootImgDualboot) == 0u);
+  assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, 0x001F000000000000ULL, SharkyBootImgHyperOs) == 0u);
+
+  /* 4. Multi-OS dynamic menu rendering (3-item and 4-item layouts + dirty-rect exact match) */
+  static const SHARKY_MENU_ENTRY_ID Entries3[3] = {
+    SharkyEntryWindows, SharkyEntryHyperOs, SharkyEntryFastboot
+  };
+  static const SHARKY_MENU_ENTRY_ID Entries4[4] = {
+    SharkyEntryWindows, SharkyEntryHyperOs, SharkyEntryLinux, SharkyEntryFastboot
+  };
+  const uint32_t TestDims[3][2] = { { 3048u, 2032u }, { 2032u, 3048u }, { 800u, 600u } };
+  for (uint32_t d = 0u; d < 3u; d++) {
+    uint32_t W = TestDims[d][0], H = TestDims[d][1];
+    uint32_t *Buf = (uint32_t *)calloc ((size_t)W * (size_t)H, sizeof (uint32_t));
+    uint32_t *Ref = (uint32_t *)calloc ((size_t)W * (size_t)H, sizeof (uint32_t));
+    assert (Buf != NULL && Ref != NULL);
+    SHARKY_FB Fb = { Buf, W, H, W, SharkyPixelBgrx };
+    SHARKY_FB FbRef = { Ref, W, H, W, SharkyPixelBgrx };
+    SHARKY_MENU_LAYOUT L3, L4;
+
+    SharkyMenuRenderFullEx (&Fb, 3u, Entries3, 0u, 500u, &L3);
+    assert (L3.ItemCount == 3u);
+    assert (L3.CardRect[0].Y + L3.CardRect[0].H < L3.CardRect[1].Y);
+    assert (L3.CardRect[1].Y + L3.CardRect[1].H < L3.CardRect[2].Y);
+    assert (L3.CardRect[2].Y + L3.CardRect[2].H <= (int32_t)H);
+    SharkyMenuRenderCards (&Fb, &L3, 2u, 0u);
+    SharkyMenuRenderFullEx (&FbRef, 3u, Entries3, 2u, 0u, NULL);
+    assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
+
+    SharkyMenuRenderFullEx (&Fb, 4u, Entries4, 0u, 1000u, &L4);
+    assert (L4.ItemCount == 4u);
+    for (uint32_t i = 0u; i < 3u; i++) {
+      assert (L4.CardRect[i].Y + L4.CardRect[i].H < L4.CardRect[i + 1u].Y);
+    }
+    assert (L4.CardRect[3].Y + L4.CardRect[3].H <= (int32_t)H);
+    SharkyMenuRenderCards (&Fb, &L4, 3u, 0u);
+    SharkyMenuRenderFullEx (&FbRef, 4u, Entries4, 3u, 0u, NULL);
+    assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
+
+    free (Buf);
+    free (Ref);
+  }
+  assert (SHARKY_DUALBOOT_MAGIC_ADDR == 0x00000009FE000000ULL);
+  printf ("[PASS] Single-slot Dualboot classifier/decisions + 3/4-item Multi-OS menu & dirty-rect parity\n");
+}
+
 int
 main (int argc, char **argv)
 {
@@ -441,6 +537,9 @@ main (int argc, char **argv)
 
   /* 2. Synthetic LUN 0 + LUN 4 A/B GPT slot-switch verification */
   TestSlotSwitching ();
+
+  /* 3. Single-slot Dualboot & Multi-OS menu verification */
+  TestSingleSlotDualbootAndMultiOs ();
 
   /* 3. Render 3048x2032 reference PPMs for visual inspection & PNG export */
   const uint32_t W = 3048u, H = 2032u;

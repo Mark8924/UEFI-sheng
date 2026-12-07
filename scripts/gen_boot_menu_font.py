@@ -199,9 +199,11 @@ def main() -> int:
     item_font, item_desc = load_clean_sans(size=60, weight=500, optical_size=60)
 
     specs = [
-        ("Title",   "Sharky Boot Menu", title_font, 0.0),
-        ("Windows", "Windows",          item_font,  0.0),
-        ("HyperOs", "HyperOS",          item_font,  0.0),
+        ("Title",    "Sharky Boot Menu", title_font, 0.0),
+        ("Windows",  "Windows",          item_font,  0.0),
+        ("HyperOs",  "HyperOS",          item_font,  0.0),
+        ("Linux",    "Linux",            item_font,  0.0),
+        ("Fastboot", "Fastboot",         item_font,  0.0),
     ]
 
     runs = []

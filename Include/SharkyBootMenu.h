@@ -18,8 +18,16 @@
 
 #include "SharkyBootMenuFont.h"
 
-#define SHARKY_MENU_ITEM_COUNT  2u
+#define SHARKY_MENU_ITEM_COUNT  2u /* Legacy default count (Windows + HyperOS) */
+#define SHARKY_MENU_MAX_ITEMS   4u /* Dynamic multi-OS capacity (Windows, HyperOS, Linux, Fastboot) */
 #define SHARKY_MENU_REF_HEIGHT  2032u
+
+typedef enum {
+  SharkyEntryWindows  = 0,
+  SharkyEntryHyperOs  = 1,
+  SharkyEntryLinux    = 2,
+  SharkyEntryFastboot = 3
+} SHARKY_MENU_ENTRY_ID;
 
 /* Exact solid matte dark palette (0x00RRGGBB) — ZERO gradients */
 #define SHARKY_COL_CANVAS       0x0B0D12u
@@ -53,18 +61,20 @@ typedef struct {
 } SHARKY_RECT;
 
 typedef struct {
-  sharky_u32  ScaleNum;
-  sharky_u32  ScaleDen;
-  SHARKY_RECT TitleRect;
-  SHARKY_RECT CardRect[SHARKY_MENU_ITEM_COUNT];
-  SHARKY_RECT CardsBounds;
-  sharky_i32  CardRadius256;
-  sharky_i32  BorderWidth256;
-  sharky_i32  PillInsetX;
-  sharky_i32  PillWidth;
-  sharky_i32  PillHeight;
-  sharky_i32  TextInsetX;
-  sharky_i32  HairlineHeight;
+  sharky_u32           ScaleNum;
+  sharky_u32           ScaleDen;
+  sharky_u32           ItemCount;
+  SHARKY_MENU_ENTRY_ID EntryIds[SHARKY_MENU_MAX_ITEMS];
+  SHARKY_RECT          TitleRect;
+  SHARKY_RECT          CardRect[SHARKY_MENU_MAX_ITEMS];
+  SHARKY_RECT          CardsBounds;
+  sharky_i32           CardRadius256;
+  sharky_i32           BorderWidth256;
+  sharky_i32           PillInsetX;
+  sharky_i32           PillWidth;
+  sharky_i32           PillHeight;
+  sharky_i32           TextInsetX;
+  sharky_i32           HairlineHeight;
 } SHARKY_MENU_LAYOUT;
 
 static inline sharky_u32
@@ -197,18 +207,73 @@ SharkyRoundedRectSdf256 (
   return ((Qx > Qy) ? Qx : Qy) - R256;
 }
 
-static inline void
-SharkyComputeLayout (sharky_u32 Width, sharky_u32 Height, SHARKY_MENU_LAYOUT *Out)
+static inline const SHARKY_GLYPH_RUN *
+SharkyGlyphForEntry (SHARKY_MENU_ENTRY_ID EntryId)
 {
+  switch (EntryId) {
+    case SharkyEntryWindows:  return &gSharkyGlyphWindows;
+    case SharkyEntryHyperOs:  return &gSharkyGlyphHyperOs;
+    case SharkyEntryLinux:    return &gSharkyGlyphLinux;
+    case SharkyEntryFastboot: return &gSharkyGlyphFastboot;
+    default:                  return &gSharkyGlyphWindows;
+  }
+}
+
+static inline void
+SharkyComputeLayoutEx (
+  sharky_u32                  Width,
+  sharky_u32                  Height,
+  sharky_u32                  ItemCount,
+  const SHARKY_MENU_ENTRY_ID *Entries,
+  SHARKY_MENU_LAYOUT         *Out
+  )
+{
+  if (ItemCount == 0u) {
+    ItemCount = SHARKY_MENU_ITEM_COUNT;
+  }
+  if (ItemCount > SHARKY_MENU_MAX_ITEMS) {
+    ItemCount = SHARKY_MENU_MAX_ITEMS;
+  }
+  Out->ItemCount = ItemCount;
+  for (sharky_u32 i = 0u; i < SHARKY_MENU_MAX_ITEMS; i++) {
+    if (Entries != NULL && i < ItemCount) {
+      Out->EntryIds[i] = Entries[i];
+    } else if (i == 0u) {
+      Out->EntryIds[i] = SharkyEntryWindows;
+    } else if (i == 1u) {
+      Out->EntryIds[i] = SharkyEntryHyperOs;
+    } else if (i == 2u) {
+      Out->EntryIds[i] = SharkyEntryLinux;
+    } else {
+      Out->EntryIds[i] = SharkyEntryFastboot;
+    }
+    Out->CardRect[i].X = 0;
+    Out->CardRect[i].Y = 0;
+    Out->CardRect[i].W = 0;
+    Out->CardRect[i].H = 0;
+  }
+
   sharky_u32 MinDim = (Width < Height) ? Width : Height;
   sharky_u32 ScaleNum = MinDim;
   sharky_u32 ScaleDen = SHARKY_MENU_REF_HEIGHT;
 
-  /* Guarantee title (867px) and cards (760px) always fit with generous horizontal margins. */
+  /* Guarantee title (867px) and cards (820px) always fit with generous horizontal margins. */
   if (Width > 0u) {
     sharky_u64 MaxScaleNum = ((sharky_u64)Width * 84u * ScaleDen) / (100u * (sharky_u64)gSharkyGlyphTitle.Width);
     if (MaxScaleNum < (sharky_u64)ScaleNum) {
       ScaleNum = (sharky_u32)MaxScaleNum;
+    }
+  }
+  /* Also guarantee vertical fit across 2..4 stacked cards on any aspect ratio. */
+  sharky_u32 RefTitleGap = (ItemCount >= 4u) ? 76u : 96u;
+  sharky_u32 RefCardH    = (ItemCount >= 4u) ? 128u : 138u;
+  sharky_u32 RefCardGap  = (ItemCount >= 4u) ? 24u : 28u;
+  sharky_u32 RefTotalH   = (sharky_u32)gSharkyGlyphTitle.Height + RefTitleGap
+                         + ItemCount * RefCardH + (ItemCount - 1u) * RefCardGap;
+  if (Height > 0u && RefTotalH > 0u) {
+    sharky_u64 MaxScaleV = ((sharky_u64)Height * 82u * ScaleDen) / (100u * (sharky_u64)RefTotalH);
+    if (MaxScaleV < (sharky_u64)ScaleNum) {
+      ScaleNum = (sharky_u32)MaxScaleV;
     }
   }
   if (ScaleNum < 256u) {
@@ -220,17 +285,19 @@ SharkyComputeLayout (sharky_u32 Width, sharky_u32 Height, SHARKY_MENU_LAYOUT *Ou
 
   sharky_i32 TitleW   = SharkyScaleI32 ((sharky_i32)gSharkyGlyphTitle.Width,  ScaleNum, ScaleDen);
   sharky_i32 TitleH   = SharkyScaleI32 ((sharky_i32)gSharkyGlyphTitle.Height, ScaleNum, ScaleDen);
-  sharky_i32 TitleGap = SharkyScaleI32 (96,  ScaleNum, ScaleDen);
+  sharky_i32 TitleGap = SharkyScaleI32 ((sharky_i32)RefTitleGap, ScaleNum, ScaleDen);
   sharky_i32 CardW    = SharkyScaleI32 (820, ScaleNum, ScaleDen);
-  sharky_i32 CardH    = SharkyScaleI32 (138, ScaleNum, ScaleDen);
-  sharky_i32 CardGap  = SharkyScaleI32 (28,  ScaleNum, ScaleDen);
+  sharky_i32 CardH    = SharkyScaleI32 ((sharky_i32)RefCardH, ScaleNum, ScaleDen);
+  sharky_i32 CardGap  = SharkyScaleI32 ((sharky_i32)RefCardGap, ScaleNum, ScaleDen);
 
   if (TitleW < 1)  { TitleW = 1; }
   if (TitleH < 1)  { TitleH = 1; }
   if (CardW < 64)  { CardW = 64; }
   if (CardH < 24)  { CardH = 24; }
+  if (CardGap < 4) { CardGap = 4; }
 
-  sharky_i32 TotalH = TitleH + TitleGap + CardH + CardGap + CardH;
+  sharky_i32 CardsH = (sharky_i32)ItemCount * CardH + (sharky_i32)(ItemCount - 1u) * CardGap;
+  sharky_i32 TotalH = TitleH + TitleGap + CardsH;
   /* Subtle upward optical centering (~1.2% of reference height) so visual weight sits calmly centered. */
   sharky_i32 OpticalNudge = SharkyScaleI32 (24, ScaleNum, ScaleDen);
   sharky_i32 TopY = ((sharky_i32)Height - TotalH) / 2 - OpticalNudge;
@@ -244,24 +311,20 @@ SharkyComputeLayout (sharky_u32 Width, sharky_u32 Height, SHARKY_MENU_LAYOUT *Ou
   Out->TitleRect.W = TitleW;
   Out->TitleRect.H = TitleH;
 
-  sharky_i32 CardX = ((sharky_i32)Width - CardW) / 2;
+  sharky_i32 CardX  = ((sharky_i32)Width - CardW) / 2;
   sharky_i32 Card0Y = TopY + TitleH + TitleGap;
-  sharky_i32 Card1Y = Card0Y + CardH + CardGap;
 
-  Out->CardRect[0].X = CardX;
-  Out->CardRect[0].Y = Card0Y;
-  Out->CardRect[0].W = CardW;
-  Out->CardRect[0].H = CardH;
-
-  Out->CardRect[1].X = CardX;
-  Out->CardRect[1].Y = Card1Y;
-  Out->CardRect[1].W = CardW;
-  Out->CardRect[1].H = CardH;
+  for (sharky_u32 i = 0u; i < ItemCount; i++) {
+    Out->CardRect[i].X = CardX;
+    Out->CardRect[i].Y = Card0Y + (sharky_i32)i * (CardH + CardGap);
+    Out->CardRect[i].W = CardW;
+    Out->CardRect[i].H = CardH;
+  }
 
   Out->CardsBounds.X = CardX - 4;
   Out->CardsBounds.Y = Card0Y - 4;
   Out->CardsBounds.W = CardW + 8;
-  Out->CardsBounds.H = (Card1Y + CardH - Card0Y) + 8;
+  Out->CardsBounds.H = CardsH + 8;
 
   Out->CardRadius256  = SharkyScaleI32 (22 * 256, ScaleNum, ScaleDen);
   Out->BorderWidth256 = SharkyScaleI32 (2 * 256,  ScaleNum, ScaleDen);
@@ -277,6 +340,16 @@ SharkyComputeLayout (sharky_u32 Width, sharky_u32 Height, SHARKY_MENU_LAYOUT *Ou
   Out->TextInsetX     = SharkyScaleI32 (72, ScaleNum, ScaleDen);
   Out->HairlineHeight = SharkyScaleI32 (3,  ScaleNum, ScaleDen);
   if (Out->HairlineHeight < 2) { Out->HairlineHeight = 2; }
+}
+
+static inline void
+SharkyComputeLayout (sharky_u32 Width, sharky_u32 Height, SHARKY_MENU_LAYOUT *Out)
+{
+  static const SHARKY_MENU_ENTRY_ID DefaultEntries[2] = {
+    SharkyEntryWindows,
+    SharkyEntryHyperOs
+  };
+  SharkyComputeLayoutEx (Width, Height, 2u, DefaultEntries, Out);
 }
 
 /* Fill a clipped rectangle with a solid color. */
@@ -582,7 +655,7 @@ SharkyDrawCard (
   }
 
   /* Draw crisp anti-aliased item label aligned by shared optical cap-height midpoint */
-  const SHARKY_GLYPH_RUN *Glyph = (Index == 0u) ? &gSharkyGlyphWindows : &gSharkyGlyphHyperOs;
+  const SHARKY_GLYPH_RUN *Glyph = SharkyGlyphForEntry (L->EntryIds[Index]);
   sharky_i32 CapMidPx = (SharkyScaleI32 (Glyph->CapCenterY256, L->ScaleNum, L->ScaleDen) + 128) >> 8;
   sharky_i32 TextX = R->X + L->TextInsetX;
   sharky_i32 TextY = (R->Y + (R->H / 2)) - CapMidPx;
@@ -602,7 +675,7 @@ SharkyMenuClearFramebuffer (const SHARKY_FB *Fb)
   }
 }
 
-/* Render ONLY the two option cards (fast dirty-rect update on key press or countdown tick). */
+/* Render ONLY the option cards (fast dirty-rect update on key press or countdown tick). */
 static inline void
 SharkyMenuRenderCards (
   const SHARKY_FB          *Fb,
@@ -614,22 +687,28 @@ SharkyMenuRenderCards (
   if (Fb == NULL || Fb->Pixels == NULL || L == NULL) {
     return;
   }
-  if (Selected >= SHARKY_MENU_ITEM_COUNT) {
+  sharky_u32 Count = L->ItemCount;
+  if (Count == 0u || Count > SHARKY_MENU_MAX_ITEMS) {
+    Count = SHARKY_MENU_ITEM_COUNT;
+  }
+  if (Selected >= Count) {
     Selected = 0u;
   }
-  for (sharky_u32 i = 0u; i < SHARKY_MENU_ITEM_COUNT; i++) {
+  for (sharky_u32 i = 0u; i < Count; i++) {
     sharky_u32 IsSel = (i == Selected) ? 1u : 0u;
     SharkyDrawCard (Fb, L, i, IsSel, IsSel ? ProgressPermille : 0u);
   }
 }
 
-/* Full-screen render of Sharky Boot Menu (solid obsidian canvas + title + 2 cards). */
+/* Full-screen render of Sharky Boot Menu with dynamic multi-OS entries (2..4 cards). */
 static inline void
-SharkyMenuRenderFull (
-  const SHARKY_FB *Fb,
-  sharky_u32       Selected,
-  sharky_u32       ProgressPermille,
-  SHARKY_MENU_LAYOUT *OutLayout
+SharkyMenuRenderFullEx (
+  const SHARKY_FB            *Fb,
+  sharky_u32                  ItemCount,
+  const SHARKY_MENU_ENTRY_ID *Entries,
+  sharky_u32                  Selected,
+  sharky_u32                  ProgressPermille,
+  SHARKY_MENU_LAYOUT         *OutLayout
   )
 {
   if (Fb == NULL || Fb->Pixels == NULL || Fb->Width == 0u || Fb->Height == 0u || Fb->Stride < Fb->Width) {
@@ -637,7 +716,7 @@ SharkyMenuRenderFull (
   }
   SHARKY_MENU_LAYOUT Local;
   SHARKY_MENU_LAYOUT *L = (OutLayout != NULL) ? OutLayout : &Local;
-  SharkyComputeLayout (Fb->Width, Fb->Height, L);
+  SharkyComputeLayoutEx (Fb->Width, Fb->Height, ItemCount, Entries, L);
 
   /* 1. Fill 100% of screen with solid deep matte obsidian (#0B0D12) */
   SharkyFillRectSolid (Fb, 0, 0, (sharky_i32)Fb->Width, (sharky_i32)Fb->Height, SHARKY_COL_CANVAS);
@@ -653,8 +732,24 @@ SharkyMenuRenderFull (
     SHARKY_COL_TITLE
     );
 
-  /* 3. Render the strictly two selectable cards: "Windows" (0) and "HyperOS" (1) */
+  /* 3. Render selectable multi-OS cards */
   SharkyMenuRenderCards (Fb, L, Selected, ProgressPermille);
+}
+
+/* Backward-compatible 2-item wrapper: "Windows" (0) and "HyperOS" (1). */
+static inline void
+SharkyMenuRenderFull (
+  const SHARKY_FB *Fb,
+  sharky_u32       Selected,
+  sharky_u32       ProgressPermille,
+  SHARKY_MENU_LAYOUT *OutLayout
+  )
+{
+  static const SHARKY_MENU_ENTRY_ID DefaultEntries[2] = {
+    SharkyEntryWindows,
+    SharkyEntryHyperOs
+  };
+  SharkyMenuRenderFullEx (Fb, 2u, DefaultEntries, Selected, ProgressPermille, OutLayout);
 }
 
 #endif /* SHARKY_BOOT_MENU_H */
