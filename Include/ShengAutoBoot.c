@@ -433,6 +433,168 @@ ShengSetUfsBootLun (IN SHARKY_SLOT TargetSlot)
   return Result;
 }
 
+/* Switch ALL raw 4K UFS LUNs + UFS hardware bBootLunEn (1=A, 2=B) to TargetSlot
+ * using 1:1 Qualcomm SM8550 ABL / bootctrl PartitionTypeGUID + A/B attribute semantics. */
+STATIC VOID
+ShengSwitchActiveSlotAllLuns (
+  IN EFI_HANDLE  *Handles,
+  IN UINTN        HandleCount,
+  IN SHARKY_SLOT  TargetSlot
+  )
+{
+  if (Handles == NULL || HandleCount == 0 || (TargetSlot != SharkySlotA && TargetSlot != SharkySlotB)) {
+    return;
+  }
+  UINTN  EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
+  UINT8 *PrimHdr = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *BakHdr  = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *Entries = AllocateZeroPool (EntriesBufSz);
+  if (PrimHdr != NULL && BakHdr != NULL && Entries != NULL) {
+    for (UINTN I = 0; I < HandleCount; I++) {
+      EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+          BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+          BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+          BlkIo->Media->LastBlock < 32ULL) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+        continue;
+      }
+      UINT32 Hsz = 0, Npe = 0;
+      UINT64 AltLba = 0, Pelba = 0;
+      if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+      UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+      UINTN  EntryBytes  = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
+      if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock || EntryBytes > EntriesBufSz) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
+        continue;
+      }
+      if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+
+      BOOLEAN BakValid = FALSE;
+      UINT64  BakPelba = 0ULL;
+      if (AltLba > Pelba + EntryBlocks && AltLba <= BlkIo->Media->LastBlock &&
+          !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr))) {
+        if (SharkyValidateGptBackup (BakHdr, AltLba, Pelba, EntryBlocks, Npe, &BakPelba)) {
+          BakValid = TRUE;
+        }
+      }
+
+      UINT32 Modified = SharkySwitchGptLunSlotInPlace (
+                          PrimHdr,
+                          Entries,
+                          Npe,
+                          BakValid ? BakHdr : NULL,
+                          TargetSlot
+                          );
+      if (Modified == 0U) {
+        continue;
+      }
+
+      (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
+      (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
+      if (BakValid) {
+        (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
+        (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
+      }
+      BlkIo->FlushBlocks (BlkIo);
+    }
+    (VOID)ShengSetUfsBootLun (TargetSlot);
+  }
+  if (PrimHdr != NULL) { FreePool (PrimHdr); }
+  if (BakHdr != NULL)  { FreePool (BakHdr); }
+  if (Entries != NULL) { FreePool (Entries); }
+}
+
+/* Complete legacy dual-slot -> single-slot migration automatically if active slot holds
+ * standalone UEFI-sheng and inactive slot has just been patched to Single-Slot Dualboot. */
+STATIC VOID
+ShengAutoMigrateLegacyToDualbootSlot (VOID)
+{
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) ||
+      Handles == NULL || HandleCount == 0) {
+    return;
+  }
+
+  UINTN  EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
+  UINT8 *PrimHdr    = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *BootHdrBuf = AllocateZeroPool (2U * SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *Entries    = AllocateZeroPool (EntriesBufSz);
+  SHARKY_SLOT MigrateTarget = SharkySlotNone;
+
+  if (PrimHdr != NULL && BootHdrBuf != NULL && Entries != NULL) {
+    for (UINTN I = 0; I < HandleCount; I++) {
+      EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+          BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+          BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+          BlkIo->Media->LastBlock < 32ULL) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+        continue;
+      }
+      UINT32 Hsz = 0, Npe = 0;
+      UINT64 AltLba = 0, Pelba = 0;
+      if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+      UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+      if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock ||
+          EntryBlocks * SHARKY_GPT_SECTOR_SIZE > EntriesBufSz) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE), Entries))) {
+        continue;
+      }
+      if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+      SHARKY_GPT_BOOT_INFO BootA, BootB;
+      if (!SharkyFindBootAbEntries (Entries, Npe, &BootA, &BootB)) {
+        continue;
+      }
+      SHARKY_SLOT ActiveSlot = SharkyDetectActiveSlot (BootA.Attributes, BootB.Attributes);
+      SHARKY_BOOTIMG_KIND KindA = SharkyBootImgUnknown;
+      SHARKY_BOOTIMG_KIND KindB = SharkyBootImgUnknown;
+      if (BootA.StartLba > 0ULL && BootA.StartLba + 1ULL <= BlkIo->Media->LastBlock &&
+          !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, BootA.StartLba, 2U * SHARKY_GPT_SECTOR_SIZE, BootHdrBuf))) {
+        KindA = SharkyClassifyBootImage (BootHdrBuf, BootHdrBuf + SHARKY_GPT_SECTOR_SIZE);
+      }
+      if (BootB.StartLba > 0ULL && BootB.StartLba + 1ULL <= BlkIo->Media->LastBlock &&
+          !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, BootB.StartLba, 2U * SHARKY_GPT_SECTOR_SIZE, BootHdrBuf))) {
+        KindB = SharkyClassifyBootImage (BootHdrBuf, BootHdrBuf + SHARKY_GPT_SECTOR_SIZE);
+      }
+      MigrateTarget = SharkyShouldAutoMigrateToDualbootSlot (ActiveSlot, KindA, KindB);
+      break;
+    }
+  }
+
+  if (PrimHdr != NULL)    { FreePool (PrimHdr); }
+  if (BootHdrBuf != NULL) { FreePool (BootHdrBuf); }
+  if (Entries != NULL)    { FreePool (Entries); }
+
+  if (MigrateTarget == SharkySlotA || MigrateTarget == SharkySlotB) {
+    DEBUG ((DEBUG_ERROR, "[MIGRATE] Legacy UEFI active + Single-Slot Dualboot on slot_%a -> switching active slot & rebooting!\n",
+            (MigrateTarget == SharkySlotA) ? "a" : "b"));
+    ShengClearScreenToBlack (NULL);
+    ShengSwitchActiveSlotAllLuns (Handles, HandleCount, MigrateTarget);
+    FreePool (Handles);
+    ShengBcbReboot ("");
+    for (;;) { gBS->Stall (1000000); }
+  }
+  FreePool (Handles);
+}
+
 /* Probe UFS LUN 4 boot_a / boot_b to determine HyperOS/Android availability and header os_version. */
 STATIC VOID
 ShengProbeAndroidSlot (
@@ -1323,6 +1485,7 @@ ShengTryBootFromAllFs (VOID)
           (UINT32)UfsCount, (UINT32)ScsiCount, (UINT32)BlkCount, (UINT32)FsCount));
 
   ShengRepairAllUfsGptHeaders ();
+  ShengAutoMigrateLegacyToDualbootSlot ();
 
   /* Dynamic OS discovery across all mounted FAT32 volumes + NVRAM + UFS boot slots */
   SHARKY_BOOT_CFG Cfg;

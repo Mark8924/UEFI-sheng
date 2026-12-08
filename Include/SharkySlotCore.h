@@ -470,6 +470,27 @@ SharkyClassifyBootHeader (const sharky_u8 *Hdr)
   return SharkyClassifyBootImage (Hdr, NULL);
 }
 
+/* Detect post-WinPE legacy dual-slot -> single-slot migration handoff:
+ * When the active slot holds legacy standalone UEFI-sheng and the inactive slot
+ * has just been patched in-place into Single-Slot Dualboot (preserving stock HyperOS
+ * alongside its matching vendor_boot/init_boot/system slot), return the inactive slot
+ * so UEFI performs a 1:1 Qualcomm SM8550 A/B slot switch (GPT TypeGUID/Attr + UFS bBootLunEn)
+ * and reboots straight into the permanent Single-Slot Dualboot slot. */
+static inline SHARKY_SLOT
+SharkyShouldAutoMigrateToDualbootSlot (
+  SHARKY_SLOT         ActiveSlot,
+  SHARKY_BOOTIMG_KIND BootAKind,
+  SHARKY_BOOTIMG_KIND BootBKind
+  )
+{
+  SHARKY_BOOTIMG_KIND ActiveKind   = (ActiveSlot == SharkySlotA) ? BootAKind : BootBKind;
+  SHARKY_BOOTIMG_KIND InactiveKind = (ActiveSlot == SharkySlotA) ? BootBKind : BootAKind;
+  if (ActiveKind == SharkyBootImgUefi && InactiveKind == SharkyBootImgDualboot) {
+    return (ActiveSlot == SharkySlotA) ? SharkySlotB : SharkySlotA;
+  }
+  return SharkySlotNone;
+}
+
 /* Decide how HyperOS should be booted:
  *   - Active slot is SharkyBootImgDualboot -> SharkySwitchWarmDualboot (single-slot warm reset, ZERO GPT/UFS writes!)
  *   - Active slot is SharkyBootImgHyperOs  -> SharkySwitchAlreadyHyperOs (e.g. fastboot boot UEFI-sheng.img)

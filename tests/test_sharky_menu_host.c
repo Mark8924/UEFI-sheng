@@ -477,6 +477,12 @@ TestSingleSlotDualbootAndMultiOs (void)
   assert (SharkyDecideHyperOsSlotSwitch (SharkySlotA, SharkyBootImgUefi, SharkyBootImgHyperOs) == SharkySwitchToSlotB);
   assert (SharkyDecideHyperOsSlotSwitch (SharkySlotB, SharkyBootImgHyperOs, SharkyBootImgUefi) == SharkySwitchToSlotA);
 
+  /* Legacy dual-slot -> single-slot auto-migration handoff */
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgUefi, SharkyBootImgDualboot) == SharkySlotB);
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotB, SharkyBootImgDualboot, SharkyBootImgUefi) == SharkySlotA);
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgHyperOs) == SharkySlotNone);
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgUefi, SharkyBootImgHyperOs) == SharkySlotNone);
+
   /* 3. Active slot tries_remaining refresh guard covers BOTH Dualboot and legacy UEFI */
   assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, 0x001F000000000000ULL, SharkyBootImgDualboot) == 1u);
   assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotB, 0x0037000000000000ULL, SharkyBootImgDualboot) == 1u);
