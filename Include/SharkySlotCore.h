@@ -84,6 +84,19 @@ SharkySwapTypeGuid16 (sharky_u8 *EntryA, sharky_u8 *EntryB)
 #define SHARKY_GPT_MAX_ENTRIES       256u
 #define SHARKY_UEFI_MAX_KERNEL_SIZE  (8u * 1024u * 1024u)
 
+/* Single-slot multi-OS cold-reset-proof mailbox (matches BootShim/BootShim.Dualboot.S & BootResetCore.h bit-for-bit):
+ * Hardware-verified on Xiaomi Pad 6S Pro (SM8550, HyperOS 3 OS3.0.303.0):
+ *   - Cold PSCI_SYSTEM_RESET wipes DRAM, and warm PSCI_SYSTEM_RESET2 hangs on sheng firmware.
+ *   - PMK8550 SDAM2 (PPID=0x085, bytes 0x70..0x73, EE0 APSS-owned) survives cold PSCI_SYSTEM_RESET 100%!
+ *   - Sharky Boot Menu writes 0x594B4853 ("SHKY") via SPMI v7 and issues clean cold PSCI_SYSTEM_RESET;
+ *     BootShim.Dualboot.S reads 0x594B4853 via SPMI v7, clears it back to 0x00000000 (one-shot),
+ *     and jumps directly to stock HyperOS _KernelStart with pristine x0..x3! */
+#define SHARKY_DUALBOOT_SDAM_PPID    0x085u
+#define SHARKY_DUALBOOT_SDAM_CELL    0x70u
+#define SHARKY_DUALBOOT_SDAM_MAGIC   0x594B4853u /* "SHKY" LE */
+#define SHARKY_DUALBOOT_SIG_OFF      0x40u       /* "EDK2-MSM" inside patched kernel header */
+#define SHARKY_DUALBOOT_EXT_OFF      0x60u       /* "SHKYDB01" extended metadata marker */
+
 typedef enum {
   SharkySlotNone = -1,
   SharkySlotA    = 0,
@@ -91,16 +104,18 @@ typedef enum {
 } SHARKY_SLOT;
 
 typedef enum {
-  SharkyBootImgUnknown = 0,
-  SharkyBootImgUefi    = 1,
-  SharkyBootImgHyperOs = 2
+  SharkyBootImgUnknown  = 0,
+  SharkyBootImgUefi     = 1,
+  SharkyBootImgHyperOs  = 2,
+  SharkyBootImgDualboot = 3 /* Single-slot stock HyperOS + BootShim.Dualboot + UEFI FD */
 } SHARKY_BOOTIMG_KIND;
 
 typedef enum {
   SharkySwitchNoAction        = 0,
   SharkySwitchAlreadyHyperOs  = 1,
   SharkySwitchToSlotA         = 2,
-  SharkySwitchToSlotB         = 3
+  SharkySwitchToSlotB         = 3,
+  SharkySwitchWarmDualboot    = 4 /* Single-slot warm-reboot into HyperOS in the SAME slot */
 } SHARKY_SWITCH_DECISION;
 
 typedef struct {
@@ -379,24 +394,66 @@ SharkyDetectActiveSlot (sharky_u64 AttrA, sharky_u64 AttrB)
   return (PrioB > PrioA) ? SharkySlotB : SharkySlotA;
 }
 
-/* Classify first 4096 bytes of a boot_a/boot_b partition (Android Boot Image v0..v4). */
+/* Check whether the first 4096 bytes of a boot partition's kernel payload (page 1)
+ * carries the single-slot BootShim.Dualboot header ("ARM\x64" at +0x38 and "EDK2-MSM" at +0x40,
+ * optionally preceded by Qualcomm's 20-byte "UNCOMPRESSED_IMG" wrapper). */
+static inline sharky_u32
+SharkyKernelPageIsDualboot (const sharky_u8 *KernelPage1)
+{
+  static const sharky_u8 Arm64Mag[4] = { 'A', 'R', 'M', 0x64u };
+  static const sharky_u8 DbSig[8]    = { 'E', 'D', 'K', '2', '-', 'M', 'S', 'M' };
+  static const sharky_u8 UncSig[16]  = {
+    'U', 'N', 'C', 'O', 'M', 'P', 'R', 'E', 'S', 'S', 'E', 'D', '_', 'I', 'M', 'G'
+  };
+  if (KernelPage1 == NULL) {
+    return 0u;
+  }
+  sharky_u32 Base = 0u;
+  sharky_u32 IsUnc = 1u;
+  for (sharky_u32 i = 0u; i < 16u; i++) {
+    if (KernelPage1[i] != UncSig[i]) {
+      IsUnc = 0u;
+      break;
+    }
+  }
+  if (IsUnc) {
+    Base = 0x14u;
+  }
+  for (sharky_u32 i = 0u; i < 4u; i++) {
+    if (KernelPage1[Base + 0x38u + i] != Arm64Mag[i]) {
+      return 0u;
+    }
+  }
+  for (sharky_u32 i = 0u; i < 8u; i++) {
+    if (KernelPage1[Base + SHARKY_DUALBOOT_SIG_OFF + i] != DbSig[i]) {
+      return 0u;
+    }
+  }
+  return 1u;
+}
+
+/* Classify a boot_a/boot_b partition from its Android Boot Image header (page 0)
+ * and optional kernel header page (page 1, 4096 bytes). */
 static inline SHARKY_BOOTIMG_KIND
-SharkyClassifyBootHeader (const sharky_u8 *Hdr)
+SharkyClassifyBootImage (const sharky_u8 *HdrPage0, const sharky_u8 *KernelPage1)
 {
   static const sharky_u8 Magic[8] = { 'A', 'N', 'D', 'R', 'O', 'I', 'D', '!' };
-  if (Hdr == NULL) {
+  if (HdrPage0 == NULL) {
     return SharkyBootImgUnknown;
   }
   for (sharky_u32 i = 0u; i < 8u; i++) {
-    if (Hdr[i] != Magic[i]) {
+    if (HdrPage0[i] != Magic[i]) {
       return SharkyBootImgUnknown;
     }
   }
-  sharky_u32 HeaderVer   = SharkyReadLe32 (Hdr + 40u);
-  sharky_u32 KernelSize  = SharkyReadLe32 (Hdr + 8u);
+  sharky_u32 HeaderVer   = SharkyReadLe32 (HdrPage0 + 40u);
+  sharky_u32 KernelSize  = SharkyReadLe32 (HdrPage0 + 8u);
   /* v0/v1/v2 store kernel_addr at +12 and ramdisk_size at +16; v3/v4 store ramdisk_size at +12. */
-  sharky_u32 RamdiskSize = (HeaderVer <= 2u) ? SharkyReadLe32 (Hdr + 16u) : SharkyReadLe32 (Hdr + 12u);
+  sharky_u32 RamdiskSize = (HeaderVer <= 2u) ? SharkyReadLe32 (HdrPage0 + 16u) : SharkyReadLe32 (HdrPage0 + 12u);
 
+  if (KernelSize > 0u && KernelPage1 != NULL && SharkyKernelPageIsDualboot (KernelPage1)) {
+    return SharkyBootImgDualboot;
+  }
   if (KernelSize > 0u && KernelSize < SHARKY_UEFI_MAX_KERNEL_SIZE && RamdiskSize == 0u) {
     return SharkyBootImgUefi;
   }
@@ -406,7 +463,38 @@ SharkyClassifyBootHeader (const sharky_u8 *Hdr)
   return SharkyBootImgUnknown;
 }
 
-/* Decide whether HyperOS boot requires switching GPT A/B active slot. */
+/* Backward-compatible wrapper when only page 0 is available. */
+static inline SHARKY_BOOTIMG_KIND
+SharkyClassifyBootHeader (const sharky_u8 *Hdr)
+{
+  return SharkyClassifyBootImage (Hdr, NULL);
+}
+
+/* Detect post-WinPE legacy dual-slot -> single-slot migration handoff:
+ * When the active slot holds legacy standalone UEFI-sheng and the inactive slot
+ * has just been patched in-place into Single-Slot Dualboot (preserving stock HyperOS
+ * alongside its matching vendor_boot/init_boot/system slot), return the inactive slot
+ * so UEFI performs a 1:1 Qualcomm SM8550 A/B slot switch (GPT TypeGUID/Attr + UFS bBootLunEn)
+ * and reboots straight into the permanent Single-Slot Dualboot slot. */
+static inline SHARKY_SLOT
+SharkyShouldAutoMigrateToDualbootSlot (
+  SHARKY_SLOT         ActiveSlot,
+  SHARKY_BOOTIMG_KIND BootAKind,
+  SHARKY_BOOTIMG_KIND BootBKind
+  )
+{
+  SHARKY_BOOTIMG_KIND ActiveKind   = (ActiveSlot == SharkySlotA) ? BootAKind : BootBKind;
+  SHARKY_BOOTIMG_KIND InactiveKind = (ActiveSlot == SharkySlotA) ? BootBKind : BootAKind;
+  if (ActiveKind == SharkyBootImgUefi && InactiveKind == SharkyBootImgDualboot) {
+    return (ActiveSlot == SharkySlotA) ? SharkySlotB : SharkySlotA;
+  }
+  return SharkySlotNone;
+}
+
+/* Decide how HyperOS should be booted:
+ *   - Active slot is SharkyBootImgDualboot -> SharkySwitchWarmDualboot (single-slot warm reset, ZERO GPT/UFS writes!)
+ *   - Active slot is SharkyBootImgHyperOs  -> SharkySwitchAlreadyHyperOs (e.g. fastboot boot UEFI-sheng.img)
+ *   - Active slot is SharkyBootImgUefi + inactive is HyperOS -> legacy A/B slot switch fallback */
 static inline SHARKY_SWITCH_DECISION
 SharkyDecideHyperOsSlotSwitch (
   SHARKY_SLOT         ActiveSlot,
@@ -417,6 +505,9 @@ SharkyDecideHyperOsSlotSwitch (
   SHARKY_BOOTIMG_KIND ActiveKind   = (ActiveSlot == SharkySlotA) ? BootAKind : BootBKind;
   SHARKY_BOOTIMG_KIND InactiveKind = (ActiveSlot == SharkySlotA) ? BootBKind : BootAKind;
 
+  if (ActiveKind == SharkyBootImgDualboot) {
+    return SharkySwitchWarmDualboot;
+  }
   if (ActiveKind == SharkyBootImgHyperOs) {
     /* Already on stock HyperOS slot (e.g. booted via `fastboot boot UEFI-sheng.img`). */
     return SharkySwitchAlreadyHyperOs;
@@ -581,7 +672,8 @@ SharkyShouldRefreshActiveUefiSlot (
   SHARKY_BOOTIMG_KIND ActiveBootKind
   )
 {
-  if ((ActiveSlot != SharkySlotA && ActiveSlot != SharkySlotB) || ActiveBootKind != SharkyBootImgUefi) {
+  if ((ActiveSlot != SharkySlotA && ActiveSlot != SharkySlotB) ||
+      (ActiveBootKind != SharkyBootImgUefi && ActiveBootKind != SharkyBootImgDualboot)) {
     return 0u;
   }
   return ((ActiveBootAttr & SHARKY_GPT_ATTR_AB_MASK) != SHARKY_GPT_ATTR_TARGET_SLOT) ? 1u : 0u;

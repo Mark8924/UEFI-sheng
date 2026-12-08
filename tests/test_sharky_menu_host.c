@@ -9,7 +9,9 @@
 #include <string.h>
 
 #include "SharkyBootMenu.h"
+#include "SharkyBootConfig.h"
 #include "SharkySlotCore.h"
+#include "BootResetCore.h"
 
 static void
 WritePpm (const char *Path, const SHARKY_FB *Fb)
@@ -428,6 +430,218 @@ TestSlotSwitching (void)
   printf ("[PASS] Qualcomm SM8550 77036cd4 PartitionTypeGUID swap + idempotency + B->A->B round-trip\n");
 }
 
+static void
+TestSingleSlotDualbootAndMultiOs (void)
+{
+  /* 1. Single-slot Dualboot Boot Image classification (Page 0 v4 header + Page 1 BootShim.Dualboot) */
+  uint8_t Page0[SHARKY_GPT_SECTOR_SIZE];
+  uint8_t Page1[SHARKY_GPT_SECTOR_SIZE];
+  memset (Page0, 0, sizeof (Page0));
+  memset (Page1, 0, sizeof (Page1));
+  memcpy (Page0, "ANDROID!", 8u);
+  SharkyWriteLe32 (Page0 + 8u,  47577600u + 0x00300000u); /* Stock HyperOS kernel + 3 MiB UEFI FD */
+  SharkyWriteLe32 (Page0 + 12u, 0u);
+  SharkyWriteLe32 (Page0 + 20u, 1584u);
+  SharkyWriteLe32 (Page0 + 40u, 4u); /* header_version = 4 */
+
+  /* Plain stock HyperOS kernel page 1 (real sheng boot_b layout: MZ + b + ARMd + PE\0\0) */
+  Page1[0] = 0x4Du; Page1[1] = 0x5Au; Page1[2] = 0x40u; Page1[3] = 0xFAu;
+  SharkyWriteLe32 (Page1 + 4u, 0x14A1FFFFu);
+  memcpy (Page1 + 0x38u, "ARM\x64", 4u);
+  memcpy (Page1 + 0x40u, "PE\0\0", 4u);
+  assert (SharkyClassifyBootImage (Page0, Page1) == SharkyBootImgHyperOs);
+
+  /* Patched BootShim.Dualboot page 1 ("ARM\x64" at +0x38, "EDK2-MSM" at +0x40) */
+  memcpy (Page1 + 0x40u, "EDK2-MSM", 8u);
+  memcpy (Page1 + 0x60u, "SHKYDB01", 8u);
+  assert (SharkyClassifyBootImage (Page0, Page1) == SharkyBootImgDualboot);
+
+  /* Qualcomm UNCOMPRESSED_IMG wrapper variant (+0x14 shift) */
+  uint8_t Page1Unc[SHARKY_GPT_SECTOR_SIZE];
+  memset (Page1Unc, 0, sizeof (Page1Unc));
+  memcpy (Page1Unc, "UNCOMPRESSED_IMG", 16u);
+  memcpy (Page1Unc + 0x14u + 0x38u, "ARM\x64", 4u);
+  memcpy (Page1Unc + 0x14u + 0x40u, "EDK2-MSM", 8u);
+  assert (SharkyClassifyBootImage (Page0, Page1Unc) == SharkyBootImgDualboot);
+
+  /* Standalone UEFI-only image (<8 MiB, no EDK2-MSM) */
+  SharkyWriteLe32 (Page0 + 8u, 787440u);
+  memset (Page1, 0, sizeof (Page1));
+  assert (SharkyClassifyBootImage (Page0, Page1) == SharkyBootImgUefi);
+
+  /* 2. Decision matrix: Single-slot Dualboot ALWAYS uses warm reboot in SAME slot (ZERO GPT/UFS writes!) */
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgHyperOs) == SharkySwitchWarmDualboot);
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotB, SharkyBootImgHyperOs, SharkyBootImgDualboot) == SharkySwitchWarmDualboot);
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgUnknown) == SharkySwitchWarmDualboot);
+  /* Legacy dual-slot fallback still works seamlessly */
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotA, SharkyBootImgUefi, SharkyBootImgHyperOs) == SharkySwitchToSlotB);
+  assert (SharkyDecideHyperOsSlotSwitch (SharkySlotB, SharkyBootImgHyperOs, SharkyBootImgUefi) == SharkySwitchToSlotA);
+
+  /* Legacy dual-slot -> single-slot auto-migration handoff */
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgUefi, SharkyBootImgDualboot) == SharkySlotB);
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotB, SharkyBootImgDualboot, SharkyBootImgUefi) == SharkySlotA);
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgHyperOs) == SharkySlotNone);
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgUefi, SharkyBootImgHyperOs) == SharkySlotNone);
+
+  /* 3. Active slot tries_remaining refresh guard covers BOTH Dualboot and legacy UEFI */
+  assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, 0x001F000000000000ULL, SharkyBootImgDualboot) == 1u);
+  assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotB, 0x0037000000000000ULL, SharkyBootImgDualboot) == 1u);
+  assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, SHARKY_GPT_ATTR_TARGET_SLOT, SharkyBootImgDualboot) == 0u);
+  assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, 0x001F000000000000ULL, SharkyBootImgHyperOs) == 0u);
+
+  /* 4. SPMI Arbiter v7 PMK8550 SDAM0 (Fastboot) & SDAM2 (Single-Slot Dualboot) verification */
+  assert (SHARKY_DUALBOOT_SDAM_PPID == BR_SDAM2_PPID);
+  assert (SHARKY_DUALBOOT_SDAM_CELL == BR_DUALBOOT_CELL);
+  assert (SHARKY_DUALBOOT_SDAM_MAGIC == BR_DUALBOOT_MAGIC);
+  {
+    uint32_t Core[0x3000 / 4];
+    uint32_t Cnfg[0x4000 / 4];
+    uint32_t *Obs = (uint32_t *)calloc (0x10000 / 4, sizeof (uint32_t));
+    uint32_t *Chn = (uint32_t *)calloc (0x240000 / 4, sizeof (uint32_t));
+    assert (Obs != NULL && Chn != NULL);
+    memset (Core, 0, sizeof (Core));
+    memset (Cnfg, 0, sizeof (Cnfg));
+    Core[0] = 0x70000001u; /* SM8550 SPMI v7 */
+    Core[BR_FEATURES / 4] = 768u;
+    Core[(BR_APID_MAP + 4u * 565u) / 4] = (BR_SDAM_PPID << 8) | (1u << 24);
+    Cnfg[565] = 0u; /* EE 0 */
+    Core[(BR_APID_MAP + 4u * 568u) / 4] = (BR_SDAM2_PPID << 8) | (1u << 24);
+    Cnfg[568] = 0u; /* EE 0 */
+    struct br_arbiter Arb = { Core, Cnfg, 0 };
+    struct br_found F0, F2;
+    assert (br_find (&Arb, &F0) == 0 && F0.apid == 565 && F0.owner == 0);
+    assert (br_find_ppid (&Arb, BR_SDAM2_PPID, &F2) == 0 && F2.apid == 568 && F2.owner == 0);
+
+    /* Simulate immediate DONE status on observer & write channels for APID 565 & 568 */
+    Obs[(BR_OBS_APID_STRIDE * 565u + BR_STATUS) / 4] = BR_STATUS_DONE;
+    Obs[(BR_OBS_APID_STRIDE * 565u + BR_RDATA0) / 4] = 0x05u; /* bit0=1, old reason=2 */
+    Chn[(BR_CHNL_APID_STRIDE * 565u + BR_STATUS) / 4] = BR_STATUS_DONE;
+    uint8_t Before = 0, After = 0;
+    assert (br_set_bootloader (Obs, Chn, &Arb, 565, &Before, &After) == 0);
+    assert (Before == 0x05u && After == 0x05u);
+    assert (Chn[(BR_CHNL_APID_STRIDE * 565u + BR_WDATA0) / 4] == 0x05u);
+
+    Obs[(BR_OBS_APID_STRIDE * 568u + BR_STATUS) / 4] = BR_STATUS_DONE;
+    Obs[(BR_OBS_APID_STRIDE * 568u + BR_RDATA0) / 4] = BR_DUALBOOT_MAGIC;
+    Chn[(BR_CHNL_APID_STRIDE * 568u + BR_STATUS) / 4] = BR_STATUS_DONE;
+    uint32_t AfterMagic = 0;
+    assert (br_set_dualboot_magic (Obs, Chn, &Arb, 568, BR_DUALBOOT_MAGIC, &AfterMagic) == 0);
+    assert (AfterMagic == BR_DUALBOOT_MAGIC);
+    assert (Chn[(BR_CHNL_APID_STRIDE * 568u + BR_WDATA0) / 4] == BR_DUALBOOT_MAGIC);
+    assert (Chn[(BR_CHNL_APID_STRIDE * 568u + BR_CMD) / 4] == 0x00000703u);
+    assert (Obs[(BR_OBS_APID_STRIDE * 568u + BR_CMD) / 4] == 0x08000703u);
+    free (Obs);
+    free (Chn);
+  }
+
+  /* 5. Dynamic BootConfig / BCD / BLS / Android os_version / Vendor label parsers */
+  SHARKY_BOOT_CFG Cfg;
+  SharkyInitBootCfg (&Cfg);
+  const char *SampleCfg =
+    "# Sharky Boot Menu config\n"
+    "timeout = 8\n"
+    "default = Arch\n"
+    "windows_label = Windows 11 Pro\n"
+    "android_label = HyperOS 3\n"
+    "entry = Fedora Workstation | /EFI/fedora/grubaa64.efi\n";
+  SharkyParseBootCfg (SampleCfg, strlen (SampleCfg), &Cfg);
+  assert (Cfg.HasTimeout == 1u && Cfg.TimeoutSec == 8u);
+  assert (strcmp (Cfg.DefaultMatch, "Arch") == 0);
+  assert (strcmp (Cfg.WindowsLabel, "Windows 11 Pro") == 0);
+  assert (strcmp (Cfg.AndroidLabel, "HyperOS 3") == 0);
+  assert (Cfg.CustomCount == 1u);
+  assert (strcmp (Cfg.Custom[0].Label, "Fedora Workstation") == 0);
+  assert (strcmp (Cfg.Custom[0].EfiPath, "\\EFI\\fedora\\grubaa64.efi") == 0);
+
+  const char *SampleBls = "title   Arch Linux (6.12 LTS)\nefi     /EFI/Linux/arch-linux.efi\n";
+  char BlsTitle[SHARKY_CFG_LABEL_CAP], BlsEfi[SHARKY_CFG_PATH_CAP];
+  SharkyParseBlsEntryConf (SampleBls, strlen (SampleBls), BlsTitle, sizeof (BlsTitle), BlsEfi, sizeof (BlsEfi));
+  assert (strcmp (BlsTitle, "Arch Linux (6.12 LTS)") == 0);
+  assert (strcmp (BlsEfi, "\\EFI\\Linux\\arch-linux.efi") == 0);
+
+  /* Synthetic Windows BCD regf hive containing both "Windows Boot Manager" (ignored) and "Windows 11" */
+  uint8_t SynthBcd[8192];
+  memset (SynthBcd, 0, sizeof (SynthBcd));
+  memcpy (SynthBcd, "regf", 4u);
+  const char *MgrStr = "Windows Boot Manager";
+  const char *Win11Str = "Windows 11";
+  for (size_t k = 0; k <= strlen (MgrStr); k++) { SynthBcd[4100 + k * 2] = (uint8_t)MgrStr[k]; }
+  for (size_t k = 0; k <= strlen (Win11Str); k++) { SynthBcd[4300 + k * 2] = (uint8_t)Win11Str[k]; }
+  char BcdLbl[SHARKY_CFG_LABEL_CAP];
+  assert (SharkyExtractBcdWindowsLabel (SynthBcd, sizeof (SynthBcd), BcdLbl, sizeof (BcdLbl)) == 1u);
+  assert (strcmp (BcdLbl, "Windows 11") == 0);
+
+  char AndLbl[SHARKY_CFG_LABEL_CAP];
+  assert (SharkyFormatAndroidOsVersion (0u, AndLbl, sizeof (AndLbl)) == 0u);
+  assert (SharkyFormatAndroidOsVersion ((14u << 25), AndLbl, sizeof (AndLbl)) == 1u);
+  assert (strcmp (AndLbl, "Android 14") == 0);
+  assert (SharkyFormatAndroidOsVersion ((13u << 25) | (1u << 18), AndLbl, sizeof (AndLbl)) == 1u);
+  assert (strcmp (AndLbl, "Android 13.1") == 0);
+
+  char VendLbl[SHARKY_CFG_LABEL_CAP];
+  SharkyFormatVendorLabel ("ubuntu", VendLbl, sizeof (VendLbl));
+  assert (strcmp (VendLbl, "Ubuntu") == 0);
+  SharkyFormatVendorLabel ("arch", VendLbl, sizeof (VendLbl));
+  assert (strcmp (VendLbl, "Arch Linux") == 0);
+  SharkyFormatVendorLabel ("cachy_os", VendLbl, sizeof (VendLbl));
+  assert (strcmp (VendLbl, "Cachy Os") == 0);
+
+  /* 6. Multi-OS dynamic Inter ASCII menu rendering (3, 4, and 6 items incl. truncation + dirty-rect parity) */
+  static const char *const Labels3[3] = { "Windows 11", "HyperOS", "Fastboot" };
+  static const char *const Labels4[4] = { "Windows 11", "Arch Linux", "HyperOS", "Fastboot" };
+  static const char *const Labels6[6] = {
+    "Windows 11",
+    "Ubuntu 24.04 LTS (ARM64 Kernel 6.12)",
+    "Fedora Workstation",
+    "Arch Linux",
+    "HyperOS",
+    "Fastboot"
+  };
+  const uint32_t TestDims[3][2] = { { 3048u, 2032u }, { 2032u, 3048u }, { 800u, 600u } };
+  for (uint32_t d = 0u; d < 3u; d++) {
+    uint32_t W = TestDims[d][0], H = TestDims[d][1];
+    uint32_t *Buf = (uint32_t *)calloc ((size_t)W * (size_t)H, sizeof (uint32_t));
+    uint32_t *Ref = (uint32_t *)calloc ((size_t)W * (size_t)H, sizeof (uint32_t));
+    assert (Buf != NULL && Ref != NULL);
+    SHARKY_FB Fb = { Buf, W, H, W, SharkyPixelBgrx };
+    SHARKY_FB FbRef = { Ref, W, H, W, SharkyPixelBgrx };
+    SHARKY_MENU_LAYOUT L3, L4, L6;
+
+    SharkyMenuRenderDynamic (&Fb, 3u, Labels3, 0u, 500u, &L3);
+    assert (L3.ItemCount == 3u);
+    assert (L3.CardRect[0].Y + L3.CardRect[0].H < L3.CardRect[1].Y);
+    assert (L3.CardRect[1].Y + L3.CardRect[1].H < L3.CardRect[2].Y);
+    assert (L3.CardRect[2].Y + L3.CardRect[2].H <= (int32_t)H);
+    SharkyMenuRenderCards (&Fb, &L3, 2u, 0u);
+    SharkyMenuRenderDynamic (&FbRef, 3u, Labels3, 2u, 0u, NULL);
+    assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
+
+    SharkyMenuRenderDynamic (&Fb, 4u, Labels4, 0u, 1000u, &L4);
+    assert (L4.ItemCount == 4u);
+    for (uint32_t i = 0u; i < 3u; i++) {
+      assert (L4.CardRect[i].Y + L4.CardRect[i].H < L4.CardRect[i + 1u].Y);
+    }
+    assert (L4.CardRect[3].Y + L4.CardRect[3].H <= (int32_t)H);
+    SharkyMenuRenderCards (&Fb, &L4, 3u, 0u);
+    SharkyMenuRenderDynamic (&FbRef, 4u, Labels4, 3u, 0u, NULL);
+    assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
+
+    SharkyMenuRenderDynamic (&Fb, 6u, Labels6, 1u, 600u, &L6);
+    assert (L6.ItemCount == 6u);
+    for (uint32_t i = 0u; i < 5u; i++) {
+      assert (L6.CardRect[i].Y + L6.CardRect[i].H < L6.CardRect[i + 1u].Y);
+    }
+    assert (L6.CardRect[5].Y + L6.CardRect[5].H <= (int32_t)H);
+    SharkyMenuRenderCards (&Fb, &L6, 4u, 0u);
+    SharkyMenuRenderDynamic (&FbRef, 6u, Labels6, 4u, 0u, NULL);
+    assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
+
+    free (Buf);
+    free (Ref);
+  }
+  printf ("[PASS] Dual-bank Hamming cookies + BootConfig/BCD/BLS parsers + dynamic Inter 3/4/6-item menu\n");
+}
+
 int
 main (int argc, char **argv)
 {
@@ -442,6 +656,9 @@ main (int argc, char **argv)
   /* 2. Synthetic LUN 0 + LUN 4 A/B GPT slot-switch verification */
   TestSlotSwitching ();
 
+  /* 3. Single-slot Dualboot & Multi-OS menu verification */
+  TestSingleSlotDualbootAndMultiOs ();
+
   /* 3. Render 3048x2032 reference PPMs for visual inspection & PNG export */
   const uint32_t W = 3048u, H = 2032u;
   uint32_t *Pixels = (uint32_t *)calloc ((size_t)W * (size_t)H, sizeof (uint32_t));
@@ -450,8 +667,9 @@ main (int argc, char **argv)
 
   char PathBuf[1024];
 
-  /* sel0: Windows selected (during active 5s countdown, ~72% remaining hairline) */
-  SharkyMenuRenderFull (&Fb, 0u, 720u, NULL);
+  /* sel0: Dynamic 4-item Inter menu (Windows 11 selected, ~72% countdown hairline) */
+  static const char *const PreviewLabels[4] = { "Windows 11", "Arch Linux", "HyperOS", "Fastboot" };
+  SharkyMenuRenderDynamic (&Fb, 4u, PreviewLabels, 0u, 720u, NULL);
   snprintf (PathBuf, sizeof (PathBuf), "%s/sharky_menu_sel0.ppm", OutDir);
   WritePpm (PathBuf, &Fb);
 
