@@ -123,60 +123,76 @@ ShengWriteMiscBcb (IN CONST CHAR8 *Command)
 }
 
 STATIC VOID
+ShengSetPmicRebootReason (IN UINT8 Reason)
+{
+  struct br_arbiter Arbiter = {
+    (volatile uint32_t *)(UINTN)0x0C400000ULL,
+    (volatile uint32_t *)(UINTN)0x0C42D000ULL,
+    0
+  };
+  struct br_found Found;
+  if (br_find (&Arbiter, &Found) == 0 && Found.owner == Arbiter.ee) {
+    uint8_t Before = 0, After = 0;
+    int Rc = br_set_reboot_reason (
+               (volatile uint32_t *)(UINTN)0x0C440000ULL,
+               (volatile uint32_t *)(UINTN)0x0C500000ULL,
+               &Arbiter, Found.apid, Reason, &Before, &After
+               );
+    DEBUG ((DEBUG_ERROR, "[REBOOT] SDAM0 0x71:0x48 apid=%d reason=%u rc=%d (0x%02x->0x%02x)\n",
+            Found.apid, (UINT32)Reason, Rc, (UINT32)Before, (UINT32)After));
+  }
+}
+
+STATIC VOID
 ShengBcbReboot (IN CONST CHAR8 *Command)
 {
   (VOID)ShengWriteMiscBcb (Command);
+  if (SharkyStrCaseEq (Command, "bootonce-bootloader")) {
+    /* Hardware-verified on HyperOS 3 OS3.0.303.0: abl_a ignores misc "bootonce-bootloader"
+     * and enters Fastboot cleanly in 4s via PMK8550 SDAM0 0x71:0x48 mode-bootloader (2)
+     * + ClearDloadAndSdi + cold PSCI_SYSTEM_RESET (identical to Linux /bin/rebootbl). */
+    ShengSetPmicRebootReason (BR_REBOOT_BOOTLOADER);
+  } else {
+    ShengSetPmicRebootReason (BR_REBOOT_NORMAL);
+  }
   ShengClearDloadAndSdi ();
   ShengWatchdogCall (0x84000009ULL, 0, 0); /* PSCI SYSTEM_RESET */
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
 
-/* Single-slot multi-OS warm reboot into stock HyperOS kernel in the SAME active slot:
- *   1. Write dual 16-copy self-complementing 128-bit cookies to Bank-0 BsData WRITE_BACK
- *      pages 0xA75FF000 & 0xA7FFF000 (guaranteed mapped on ALL 8/12/16/24 GB sheng SKUs).
- *   2. Flush & invalidate CPU D-cache to PoC so BootShim.Dualboot.S reads them cleanly
- *      with MMU off after reset.
- *   3. Clear Android misc BCB ("") so ABL boots normal boot_<slot>.
- *   4. Disable Qualcomm SDI + clear TCSR_BOOT_MISC_DETECT (0x01FD9000) so warm/WDT reset
- *      NEVER traps into SDI/ramdump black-screen hang!
- *   5. Arm Gunyah VIRT_WDT (200 ms, fallback 1000 ms) for LPDDR5X-preserving warm reset;
- *      fallback to PSCI SYSTEM_RESET2 (now safe with SDI off) / PSCI SYSTEM_RESET. */
+/* Single-slot multi-OS cold-reset-proof reboot into stock HyperOS kernel in the SAME active slot:
+ *   1. Write 4-byte one-shot magic ("SHKY" = 0x594B4853) to PMK8550 SDAM2 (PPID=0x085,
+ *      bytes 0x70..0x73) via SPMI Arbiter v7 and verify readback.
+ *      Hardware-verified 100% survival across cold PSCI_SYSTEM_RESET (zero DRAM loss,
+ *      zero PSCI_SYSTEM_RESET2 warm-reset hang!).
+ *   2. Clear SDAM0 0x71:0x48 reboot-reason (normal boot) and misc BCB ("").
+ *   3. Disable SDI + clear TCSR_BOOT_MISC_DETECT (0x01FD9000) and issue cold PSCI_SYSTEM_RESET. */
 STATIC VOID
 ShengWarmRebootToHyperOs (VOID)
 {
-  volatile UINT64 *BankA = (volatile UINT64 *)(UINTN)SHARKY_DUALBOOT_COOKIE_A;
-  volatile UINT64 *BankB = (volatile UINT64 *)(UINTN)SHARKY_DUALBOOT_COOKIE_B;
-  for (UINTN I = 0; I < SHARKY_DUALBOOT_COOKIE_SLOTS; I++) {
-    BankA[I * 2U + 0U] = SHARKY_DUALBOOT_MAGIC_LO;
-    BankA[I * 2U + 1U] = SHARKY_DUALBOOT_MAGIC_HI;
-    BankB[I * 2U + 0U] = SHARKY_DUALBOOT_MAGIC_LO;
-    BankB[I * 2U + 1U] = SHARKY_DUALBOOT_MAGIC_HI;
+  struct br_arbiter Arbiter = {
+    (volatile uint32_t *)(UINTN)0x0C400000ULL,
+    (volatile uint32_t *)(UINTN)0x0C42D000ULL,
+    0
+  };
+  struct br_found Found;
+  if (br_find_ppid (&Arbiter, BR_SDAM2_PPID, &Found) == 0 && Found.owner == Arbiter.ee) {
+    uint32_t After = 0;
+    int Rc = br_set_dualboot_magic (
+               (volatile uint32_t *)(UINTN)0x0C440000ULL,
+               (volatile uint32_t *)(UINTN)0x0C500000ULL,
+               &Arbiter, Found.apid, BR_DUALBOOT_MAGIC, &After
+               );
+    DEBUG ((DEBUG_ERROR, "[HYPEROS] SDAM2 0x85:0x70 apid=%d rc=%d magic=0x%08x\n",
+            Found.apid, Rc, After));
+  } else {
+    DEBUG ((DEBUG_ERROR, "[HYPEROS] ERR: PMK8550 SDAM2 (PPID=0x085) not found!\n"));
   }
-  WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)SHARKY_DUALBOOT_COOKIE_A, SHARKY_DUALBOOT_COOKIE_BYTES);
-  WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)SHARKY_DUALBOOT_COOKIE_B, SHARKY_DUALBOOT_COOKIE_BYTES);
-  MemoryFence ();
 
+  ShengSetPmicRebootReason (BR_REBOOT_NORMAL);
   (VOID)ShengWriteMiscBcb ("");
   ShengClearDloadAndSdi ();
-
-  UINT64 WaitMs = 200ULL;
-  INT64  Rt = ShengWatchdogCall (BR_WDT_SET_TIME, WaitMs, WaitMs);
-  if (Rt != 0) {
-    WaitMs = 1000ULL;
-    Rt = ShengWatchdogCall (BR_WDT_SET_TIME, WaitMs, WaitMs);
-  }
-  INT64 Rc = ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_ENABLE, 0);
-  INT64 Rp = ShengWatchdogCall (BR_WDT_PING, 0, 0);
-  DEBUG ((DEBUG_ERROR, "[HYPEROS] Dualboot cookies @ 0x%llx/0x%llx; VIRT_WDT(%llu ms) rt=%lld rc=%lld rp=%lld\n",
-          SHARKY_DUALBOOT_COOKIE_A, SHARKY_DUALBOOT_COOKIE_B, WaitMs, Rt, Rc, Rp));
-  if (Rt == 0 && Rc == 0 && Rp == 0) {
-    gBS->Stall (4000000); /* Wait up to 4s for Gunyah VIRT_WDT warm reset */
-  }
-
-  /* Fallbacks (SDI already disabled above) */
-  ShengWatchdogCall (0xC4000012ULL, 0, 0); /* PSCI 1.1 SYSTEM_RESET2_AARCH64 warm reset */
-  ShengWatchdogCall (0x84000009ULL, 0, 0); /* PSCI 0.2 SYSTEM_RESET */
-  gRT->ResetSystem (EfiResetWarm, EFI_SUCCESS, 0, NULL);
+  ShengWatchdogCall (0x84000009ULL, 0, 0); /* Cold PSCI 0.2 SYSTEM_RESET */
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
 

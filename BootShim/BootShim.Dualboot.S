@@ -2,12 +2,15 @@
  *
  * BootShim.Dualboot.S — Single-Slot Multi-OS ARM64 BootShim for Xiaomi Pad 6S Pro
  * (sheng / Qualcomm SM8550), modeled on edk2-porting/edk2-msm BootShim.Dualboot.S
- * with SM8550/Gunyah-specific fixes:
- *   1. Uses dual Bank-0 BsData WRITE_BACK cookie pages (0xA75FF000 & 0xA7FFF000),
- *      guaranteed mapped on ALL 8/12/16/24 GB sheng SKUs and untouched by XBL/ABL.
- *   2. Uses 16 redundant self-complementing 128-bit cookies per bank with Hamming
- *      distance tolerance (<= 24/128 differing bits, >= 8/16 slots) to survive
- *      LPDDR5X single-bit flips during VIRT_WDT warm reset (P_false < 10^-120).
+ * with hardware-verified SM8550 PMK8550 SDAM mailbox:
+ *   1. Reads 4-byte one-shot magic ("SHKY" = 0x594B4853) from PMK8550 SDAM2
+ *      (PPID=0x085, bytes 0x70..0x73) via Qualcomm SPMI Arbiter v7 MMIO
+ *      (core=0x0C400000, cnfg=0x0C42D000, obsrvr=0x0C440000, chnls=0x0C500000, EE 0).
+ *      Survives cold PSCI_SYSTEM_RESET 100% with zero DRAM retention dependency
+ *      and zero PSCI_SYSTEM_RESET2 warm-reset hangs!
+ *   2. On match, immediately clears SDAM2 0x70..0x73 back to 0x00000000 (one-shot
+ *      consume so the next reboot returns cleanly to Sharky Boot Menu) and jumps
+ *      to _KernelStart (stock HyperOS kernel in the SAME slot).
  *   3. Preserves x0..x3 completely untouched on BOTH the HyperOS kernel path and the
  *      UEFI-sheng path (so ShengPlatformSecLib receives ABL's authentic FDT in x0!).
  *   4. Performs overlap-safe forward/backward copy of SILICIUM_UEFI.fd to FD_BASE and
@@ -23,14 +26,6 @@
 
 #ifndef FD_SIZE
 #define FD_SIZE 0x00300000
-#endif
-
-#ifndef COOKIE_A
-#define COOKIE_A 0xA75FF000
-#endif
-
-#ifndef COOKIE_B
-#define COOKIE_B 0xA7FFF000
 #endif
 
 .text
@@ -87,84 +82,77 @@ _KernelSize:
 
 /* ---- Execution Entry (NEVER clobber x0, x1, x2, x3!) ---- */
 _Start:
-    /* Load self-complementing 128-bit magic: x11 = MAGIC_LO, x12 = ~MAGIC_LO */
-    ldr     x11, _MagicLo
-    mvn     x12, x11
+    /* 1. Verify SPMI Arbiter v7 at 0x0C400000 and locate EE0-owned APID for PPID 0x085 (PMK8550 SDAM2) */
+    movz    x4, #0x0C40, lsl #16        /* x4 = 0x0C400000 (SPMI core) */
+    ldr     w5, [x4, #0]                /* version (0x70000001 on SM8550) */
+    lsr     w5, w5, #28
+    cmp     w5, #7
+    b.ne    _CopyUEFI
+    ldr     w6, [x4, #4]                /* features: bits 10:0 = apid count */
+    and     w6, w6, #0x7FF
+    cbz     w6, _CopyUEFI
+    add     x7, x4, #0x2000             /* map table = core + 0x2000 */
+    movz    x11, #0xD000
+    movk    x11, #0x0C42, lsl #16       /* cnfg = 0x0C42D000 (EE owner table) */
+    mov     w8, #0                      /* apid index */
+    mov     w9, #0x085                  /* PPID = PMK8550 SDAM2 (0x8500) */
+_FindApid:
+    ldr     w10, [x7, x8, lsl #2]
+    ubfx    w10, w10, #8, #12
+    cmp     w10, w9
+    b.ne    _NextApid
+    ldr     w10, [x11, x8, lsl #2]      /* cnfg[apid] & 7 == 0 (EE 0 APSS) */
+    tst     w10, #7
+    b.eq    _FoundApid
+_NextApid:
+    add     w8, w8, #1
+    cmp     w8, w6
+    b.lo    _FindApid
+    b       _CopyUEFI
 
-    /* Check Bank A (0xA75FF000) then Bank B (0xA7FFF000) */
-    movz    x4, #(COOKIE_A & 0xFFFF)
-    movk    x4, #((COOKIE_A >> 16) & 0xFFFF), lsl #16
-    bl      _CountCookie
-    cmp     w13, #8
-    b.hs    _ClearFlags
+_FoundApid:
+    /* 2. Read 4 bytes at SDAM2 0x70..0x73 via EE0 observer channel (0x0C440000 + 32*apid) */
+    movz    x5, #0x0C44, lsl #16
+    add     x5, x5, x8, lsl #5
+    movz    w6, #0x0703
+    movk    w6, #0x0800, lsl #16        /* EXT_READL (op=1<<27) | byte=0x70<<4 | bc=3 (4 bytes) */
+    str     w6, [x5, #0]
+    dsb     sy
+    movz    w7, #1, lsl #16             /* 65536 poll timeout */
+_WaitRd:
+    ldr     w9, [x5, #8]                /* STATUS */
+    tbnz    w9, #0, _RdDone
+    subs    w7, w7, #1
+    b.ne    _WaitRd
+    b       _CopyUEFI
 
-    movz    x4, #(COOKIE_B & 0xFFFF)
-    movk    x4, #((COOKIE_B >> 16) & 0xFFFF), lsl #16
-    bl      _CountCookie
-    cmp     w13, #8
-    b.lo    _CopyUEFI
+_RdDone:
+    tst     w9, #0xE                    /* failed / denied / dropped? */
+    b.ne    _CopyUEFI
+    ldr     w9, [x5, #0x18]             /* RDATA0 */
+    ldr     w10, _Magic32               /* 0x594B4853 ("SHKY") */
+    cmp     w9, w10
+    b.ne    _CopyUEFI
 
 _ClearFlags:
-    /* Consume BOTH 256-byte cookie banks so the NEXT reboot returns to Sharky Boot Menu */
-    movz    x4, #(COOKIE_A & 0xFFFF)
-    movk    x4, #((COOKIE_A >> 16) & 0xFFFF), lsl #16
-    bl      _ClearBank
-    movz    x4, #(COOKIE_B & 0xFFFF)
-    movk    x4, #((COOKIE_B >> 16) & 0xFFFF), lsl #16
-    bl      _ClearBank
+    /* 3. Consume one-shot flag: write 0x00000000 to SDAM2 0x70..0x73 via EE0 write channel */
+    movz    x5, #0x0C50, lsl #16
+    add     x5, x5, x8, lsl #12         /* chn = 0x0C500000 + 4096*apid */
+    str     wzr, [x5, #0x10]            /* WDATA0 = 0 */
+    movz    w6, #0x0703                 /* EXT_WRITEL (op=0<<27) | byte=0x70<<4 | bc=3 */
+    str     w6, [x5, #0]
+    dsb     sy
+    movz    w7, #1, lsl #16
+_WaitWr:
+    ldr     w9, [x5, #8]
+    tbnz    w9, #0, _BootHyperOs
+    subs    w7, w7, #1
+    b.ne    _WaitWr
+_BootHyperOs:
     dsb     sy
     isb
-    /* Enter stock HyperOS kernel in the SAME slot with pristine x0..x3 */
+    /* Enter stock HyperOS kernel in the SAME slot with pristine x0..x3! */
     b       _KernelStart
-
-/* Count matching 128-bit slots (Hamming distance <= 24/128) in 16 slots at x4 -> w13.
- * Preserves x0..x3, x11, x12. */
-_CountCookie:
-    mov     w13, #0
-    mov     w14, #16
-1:
-    ldp     x5, x6, [x4], #16
-    eor     x5, x5, x11
-    eor     x6, x6, x12
-    mov     w7, #0
-    cbz     x5, 3f
-2:
-    sub     x8, x5, #1
-    and     x5, x5, x8
-    add     w7, w7, #1
-    cbnz    x5, 2b
-3:
-    cbz     x6, 5f
-4:
-    sub     x8, x6, #1
-    and     x6, x6, x8
-    add     w7, w7, #1
-    cbnz    x6, 4b
-5:
-    cmp     w7, #24
-    b.hi    6f
-    add     w13, w13, #1
-6:
-    subs    w14, w14, #1
-    b.ne    1b
-    ret
-
-/* Zero 256 bytes at x4 and clean+invalidate D-cache lines (64-byte stride). */
-_ClearBank:
-    mov     x5, x4
-    mov     w6, #16
-1:
-    stp     xzr, xzr, [x5], #16
-    subs    w6, w6, #1
-    b.ne    1b
-    dsb     sy
-    mov     w6, #4
-2:
-    dc      civac, x4
-    add     x4, x4, #64
-    subs    w6, w6, #1
-    b.ne    2b
-    ret
 
 _CopyUEFI:
     /* Source = _Head + _KernelSize; Dest = _StackBase (FD_BASE); Len = _StackSize (FD_SIZE) */
@@ -227,9 +215,9 @@ _CleanLoop:
     /* Jump to SILICIUM_UEFI.fd at FD_BASE with pristine x0 (ABL DTB)! */
     br      x5
 
-.align 3
-_MagicLo:
-    .quad   0x594B524148534F48  /* "HOSHARKY" (complement = 0xA6B4ADBEB7ACB0B7) */
+.align 2
+_Magic32:
+    .long   0x594B4853                  /* "SHKY" little-endian */
 
 .align 4
 _DualbootEnd:

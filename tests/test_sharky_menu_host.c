@@ -11,6 +11,7 @@
 #include "SharkyBootMenu.h"
 #include "SharkyBootConfig.h"
 #include "SharkySlotCore.h"
+#include "BootResetCore.h"
 
 static void
 WritePpm (const char *Path, const SHARKY_FB *Fb)
@@ -482,23 +483,50 @@ TestSingleSlotDualbootAndMultiOs (void)
   assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, SHARKY_GPT_ATTR_TARGET_SLOT, SharkyBootImgDualboot) == 0u);
   assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, 0x001F000000000000ULL, SharkyBootImgHyperOs) == 0u);
 
-  /* 4. Dual-bank Hamming-distance cookie tolerance (matches BootShim.Dualboot.S bit-for-bit) */
-  assert (SHARKY_DUALBOOT_COOKIE_A == 0x00000000A75FF000ULL);
-  assert (SHARKY_DUALBOOT_COOKIE_B == 0x00000000A7FFF000ULL);
-  uint8_t Bank[SHARKY_DUALBOOT_COOKIE_BYTES];
-  memset (Bank, 0x00, sizeof (Bank));
-  assert (SharkyDualbootCookieCountMatches (Bank) == 0u);
-  memset (Bank, 0xFF, sizeof (Bank));
-  assert (SharkyDualbootCookieCountMatches (Bank) == 0u);
-  for (uint32_t i = 0u; i < SHARKY_DUALBOOT_COOKIE_SLOTS; i++) {
-    SharkyWriteLe64 (Bank + i * 16u + 0u, SHARKY_DUALBOOT_MAGIC_LO);
-    SharkyWriteLe64 (Bank + i * 16u + 8u, SHARKY_DUALBOOT_MAGIC_HI);
+  /* 4. SPMI Arbiter v7 PMK8550 SDAM0 (Fastboot) & SDAM2 (Single-Slot Dualboot) verification */
+  assert (SHARKY_DUALBOOT_SDAM_PPID == BR_SDAM2_PPID);
+  assert (SHARKY_DUALBOOT_SDAM_CELL == BR_DUALBOOT_CELL);
+  assert (SHARKY_DUALBOOT_SDAM_MAGIC == BR_DUALBOOT_MAGIC);
+  {
+    uint32_t Core[0x3000 / 4];
+    uint32_t Cnfg[0x4000 / 4];
+    uint32_t *Obs = (uint32_t *)calloc (0x10000 / 4, sizeof (uint32_t));
+    uint32_t *Chn = (uint32_t *)calloc (0x240000 / 4, sizeof (uint32_t));
+    assert (Obs != NULL && Chn != NULL);
+    memset (Core, 0, sizeof (Core));
+    memset (Cnfg, 0, sizeof (Cnfg));
+    Core[0] = 0x70000001u; /* SM8550 SPMI v7 */
+    Core[BR_FEATURES / 4] = 768u;
+    Core[(BR_APID_MAP + 4u * 565u) / 4] = (BR_SDAM_PPID << 8) | (1u << 24);
+    Cnfg[565] = 0u; /* EE 0 */
+    Core[(BR_APID_MAP + 4u * 568u) / 4] = (BR_SDAM2_PPID << 8) | (1u << 24);
+    Cnfg[568] = 0u; /* EE 0 */
+    struct br_arbiter Arb = { Core, Cnfg, 0 };
+    struct br_found F0, F2;
+    assert (br_find (&Arb, &F0) == 0 && F0.apid == 565 && F0.owner == 0);
+    assert (br_find_ppid (&Arb, BR_SDAM2_PPID, &F2) == 0 && F2.apid == 568 && F2.owner == 0);
+
+    /* Simulate immediate DONE status on observer & write channels for APID 565 & 568 */
+    Obs[(BR_OBS_APID_STRIDE * 565u + BR_STATUS) / 4] = BR_STATUS_DONE;
+    Obs[(BR_OBS_APID_STRIDE * 565u + BR_RDATA0) / 4] = 0x05u; /* bit0=1, old reason=2 */
+    Chn[(BR_CHNL_APID_STRIDE * 565u + BR_STATUS) / 4] = BR_STATUS_DONE;
+    uint8_t Before = 0, After = 0;
+    assert (br_set_bootloader (Obs, Chn, &Arb, 565, &Before, &After) == 0);
+    assert (Before == 0x05u && After == 0x05u);
+    assert (Chn[(BR_CHNL_APID_STRIDE * 565u + BR_WDATA0) / 4] == 0x05u);
+
+    Obs[(BR_OBS_APID_STRIDE * 568u + BR_STATUS) / 4] = BR_STATUS_DONE;
+    Obs[(BR_OBS_APID_STRIDE * 568u + BR_RDATA0) / 4] = BR_DUALBOOT_MAGIC;
+    Chn[(BR_CHNL_APID_STRIDE * 568u + BR_STATUS) / 4] = BR_STATUS_DONE;
+    uint32_t AfterMagic = 0;
+    assert (br_set_dualboot_magic (Obs, Chn, &Arb, 568, BR_DUALBOOT_MAGIC, &AfterMagic) == 0);
+    assert (AfterMagic == BR_DUALBOOT_MAGIC);
+    assert (Chn[(BR_CHNL_APID_STRIDE * 568u + BR_WDATA0) / 4] == BR_DUALBOOT_MAGIC);
+    assert (Chn[(BR_CHNL_APID_STRIDE * 568u + BR_CMD) / 4] == 0x00000703u);
+    assert (Obs[(BR_OBS_APID_STRIDE * 568u + BR_CMD) / 4] == 0x08000703u);
+    free (Obs);
+    free (Chn);
   }
-  assert (SharkyDualbootCookieCountMatches (Bank) == 16u);
-  /* Flip exactly 24 bits in slot 0 (still matches!) and 25 bits in slot 1 (rejected!) */
-  Bank[0] ^= 0xFFu; Bank[1] ^= 0xFFu; Bank[2] ^= 0xFFu; /* 24 bits */
-  Bank[16] ^= 0xFFu; Bank[17] ^= 0xFFu; Bank[18] ^= 0xFFu; Bank[19] ^= 0x01u; /* 25 bits */
-  assert (SharkyDualbootCookieCountMatches (Bank) == 15u);
 
   /* 5. Dynamic BootConfig / BCD / BLS / Android os_version / Vendor label parsers */
   SHARKY_BOOT_CFG Cfg;
