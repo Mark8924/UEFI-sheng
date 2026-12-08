@@ -254,6 +254,14 @@ DefinitionBlock ("", "SSDT", 2, "XIAOMI", "SHENGWIN", 0x00000003)
             {
                 Return (0x0F)
             }
+
+            Name (_CRS, ResourceTemplate ()  // _CRS: Current Resource Settings
+            {
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, )
+                {
+                    0x00000105,         // IPCC APSS->ADSP GIC_SPI 229 (GSIV 261, non-wake)
+                }
+            })
         }
 
         Device (PWR0)
