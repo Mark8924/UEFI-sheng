@@ -379,11 +379,17 @@ jobs:
                   itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n", 1)
               if "gEfiGraphicsOutputProtocolGuid" not in itxt:
                   itxt = itxt.replace("gEfiSimpleTextInProtocolGuid\n", "gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n", 1)
+          if "gEfiGlobalVariableGuid" not in itxt:
+              if "[Guids]\n" in itxt:
+                  itxt = itxt.replace("[Guids]\n", "[Guids]\n  gEfiGlobalVariableGuid\n", 1)
+              else:
+                  itxt += "\n[Guids]\n  gEfiGlobalVariableGuid\n"
           pbm_inf.write_text(itxt)
           shutil.copy2(pkg / "Include/ShengBootGuard.h", pbm_dir / "ShengBootGuard.h")
           shutil.copy2("winuefi/Include/BootResetCore.h", pbm_dir / "BootResetCore.h")
           shutil.copy2("winuefi/Include/SharkyBootMenuFont.h", pbm_dir / "SharkyBootMenuFont.h")
           shutil.copy2("winuefi/Include/SharkyBootMenu.h", pbm_dir / "SharkyBootMenu.h")
+          shutil.copy2("winuefi/Include/SharkyBootConfig.h", pbm_dir / "SharkyBootConfig.h")
           shutil.copy2("winuefi/Include/SharkySlotCore.h", pbm_dir / "SharkySlotCore.h")
           ctxt = pbm_c.read_text().replace("\r\n", "\n")
           helper = "/* SHENG_AB_START */\n" + Path("winuefi/Include/ShengAutoBoot.c").read_text() + "\n/* SHENG_AB_END */"

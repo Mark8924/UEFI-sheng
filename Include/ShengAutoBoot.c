@@ -1,3 +1,5 @@
+#include <Guid/FileInfo.h>
+#include <Guid/GlobalVariable.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/DevicePathLib.h>
@@ -15,7 +17,66 @@
 #include "ShengBootGuard.h"
 #define SHARKY_UEFI_TYPES 1
 #include "SharkyBootMenu.h"
+#include "SharkyBootConfig.h"
 #include "SharkySlotCore.h"
+
+/* 4-arg ARM SMCCC 1.1 SMC helper for Qualcomm SCM (SDI disable + TCSR dload clear) */
+STATIC UINT64 __attribute__((noinline))
+ShengSmcCall4 (
+  IN  UINT64  Fid,
+  IN  UINT64  Arg1,
+  IN  UINT64  Arg2,
+  IN  UINT64  Arg3,
+  OUT UINT64 *OutR1 OPTIONAL
+  )
+{
+  register UINT64 X0 __asm__("x0") = Fid;
+  register UINT64 X1 __asm__("x1") = Arg1;
+  register UINT64 X2 __asm__("x2") = Arg2;
+  register UINT64 X3 __asm__("x3") = Arg3;
+  register UINT64 X4 __asm__("x4") = 0;
+  register UINT64 X5 __asm__("x5") = 0;
+  register UINT64 X6 __asm__("x6") = 0;
+  register UINT64 X7 __asm__("x7") = 0;
+  __asm__ volatile (
+    "dsb sy\n\tsmc #0"
+    : "+r"(X0), "+r"(X1), "+r"(X2), "+r"(X3), "+r"(X4), "+r"(X5), "+r"(X6), "+r"(X7)
+    :
+    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory"
+    );
+  if (OutR1 != NULL) {
+    *OutR1 = X1;
+  }
+  return X0;
+}
+
+/* Disable Qualcomm SM8550 SDI (System Debug Image) & clear TCSR_BOOT_MISC_DETECT (0x01FD9000)
+ * download cookie before issuing a warm/watchdog reset.
+ * Matches mainline Linux drivers/firmware/qcom/qcom_scm.c + sm8550.dtsi (&tcsr 0x19000 = 0x01FD9000):
+ * without disabling SDI, warm reset / WDT reset on HyperOS 3 traps in SDI/ramdump black-screen hang! */
+STATIC VOID
+ShengClearDloadAndSdi (VOID)
+{
+  UINT64 R1_64 = 0, R1_32 = 0, R1 = 0;
+  /* QCOM_SCM_SVC_INFO (0x06), QCOM_SCM_INFO_IS_CALL_AVAIL (0x01) -> 0x0601 */
+  UINT64 R0_64 = ShengSmcCall4 (0xC2000601ULL, 1ULL, 0x02000601ULL, 0ULL, &R1_64);
+  UINT64 R0_32 = ShengSmcCall4 (0x82000601ULL, 1ULL, 0x02000601ULL, 0ULL, &R1_32);
+  UINT64 ScmBase;
+  if (R0_64 == 0ULL && R1_64 == 1ULL) {
+    ScmBase = 0xC2000000ULL;
+  } else if (R0_32 == 0ULL && R1_32 == 1ULL) {
+    ScmBase = 0x82000000ULL;
+  } else {
+    ScmBase = 0xC2000000ULL;
+  }
+
+  /* 1. QCOM_SCM_SVC_BOOT (0x01) | QCOM_SCM_BOOT_SDI_CONFIG (0x09): disable_wdog_debug=1, disable_sdi=0 */
+  (VOID)ShengSmcCall4 (ScmBase | 0x0109ULL, 2ULL, 1ULL, 0ULL, &R1);
+  /* 2. QCOM_SCM_SVC_IO (0x05) | QCOM_SCM_IO_WRITE (0x02): clear SM8550 TCSR_BOOT_MISC_DETECT (0x01FD9000) */
+  (VOID)ShengSmcCall4 (ScmBase | 0x0502ULL, 2ULL, 0x01FD9000ULL, 0ULL, &R1);
+  /* 3. Legacy QCOM_SCM_BOOT_SET_DLOAD_MODE (0x10): args[0]=0x10, args[1]=0 */
+  (VOID)ShengSmcCall4 (ScmBase | 0x0110ULL, 2ULL, 0x10ULL, 0ULL, &R1);
+}
 
 /* Write standard Android Bootloader Control Block (BCB) to LUN 0 misc (LBA 1024).
  * Works safely on HyperOS 1, 2, and 3 without touching PMIC SDAM (which triggers
@@ -65,38 +126,57 @@ STATIC VOID
 ShengBcbReboot (IN CONST CHAR8 *Command)
 {
   (VOID)ShengWriteMiscBcb (Command);
+  ShengClearDloadAndSdi ();
   ShengWatchdogCall (0x84000009ULL, 0, 0); /* PSCI SYSTEM_RESET */
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
 
 /* Single-slot multi-OS warm reboot into stock HyperOS kernel in the SAME active slot:
- *   1. Write 256-bit magic signature to SHARKY_DUALBOOT_MAGIC_ADDR (0x9FE000000, valid
- *      Bank 1 SDRAM on ALL 8/12/16/24 GB sheng SKUs, untouched by XBL/TZ/HYP/ABL).
- *   2. Flush & invalidate CPU D-cache to PoC so BootShim.Dualboot.S reads it cleanly
- *      with MMU off after warm reset.
+ *   1. Write dual 16-copy self-complementing 128-bit cookies to Bank-0 BsData WRITE_BACK
+ *      pages 0xA75FF000 & 0xA7FFF000 (guaranteed mapped on ALL 8/12/16/24 GB sheng SKUs).
+ *   2. Flush & invalidate CPU D-cache to PoC so BootShim.Dualboot.S reads them cleanly
+ *      with MMU off after reset.
  *   3. Clear Android misc BCB ("") so ABL boots normal boot_<slot>.
- *   4. Issue PSCI SYSTEM_RESET2 (0xC4000012, reset_type=0 = SYSTEM_WARM_RESET) so LPDDR5X
- *      stays in self-refresh across reset; fallback to EfiResetWarm / PSCI SYSTEM_RESET. */
+ *   4. Disable Qualcomm SDI + clear TCSR_BOOT_MISC_DETECT (0x01FD9000) so warm/WDT reset
+ *      NEVER traps into SDI/ramdump black-screen hang!
+ *   5. Arm Gunyah VIRT_WDT (200 ms, fallback 1000 ms) for LPDDR5X-preserving warm reset;
+ *      fallback to PSCI SYSTEM_RESET2 (now safe with SDI off) / PSCI SYSTEM_RESET. */
 STATIC VOID
 ShengWarmRebootToHyperOs (VOID)
 {
-  volatile UINT64 *Mailbox = (volatile UINT64 *)(UINTN)SHARKY_DUALBOOT_MAGIC_ADDR;
-  Mailbox[0] = SHARKY_DUALBOOT_MAGIC0;
-  Mailbox[1] = SHARKY_DUALBOOT_MAGIC1;
-  Mailbox[2] = SHARKY_DUALBOOT_MAGIC2;
-  Mailbox[3] = SHARKY_DUALBOOT_MAGIC3;
-  WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)SHARKY_DUALBOOT_MAGIC_ADDR, 64U);
+  volatile UINT64 *BankA = (volatile UINT64 *)(UINTN)SHARKY_DUALBOOT_COOKIE_A;
+  volatile UINT64 *BankB = (volatile UINT64 *)(UINTN)SHARKY_DUALBOOT_COOKIE_B;
+  for (UINTN I = 0; I < SHARKY_DUALBOOT_COOKIE_SLOTS; I++) {
+    BankA[I * 2U + 0U] = SHARKY_DUALBOOT_MAGIC_LO;
+    BankA[I * 2U + 1U] = SHARKY_DUALBOOT_MAGIC_HI;
+    BankB[I * 2U + 0U] = SHARKY_DUALBOOT_MAGIC_LO;
+    BankB[I * 2U + 1U] = SHARKY_DUALBOOT_MAGIC_HI;
+  }
+  WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)SHARKY_DUALBOOT_COOKIE_A, SHARKY_DUALBOOT_COOKIE_BYTES);
+  WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)SHARKY_DUALBOOT_COOKIE_B, SHARKY_DUALBOOT_COOKIE_BYTES);
   MemoryFence ();
 
   (VOID)ShengWriteMiscBcb ("");
-  DEBUG ((DEBUG_ERROR, "[HYPEROS] Single-slot Dualboot: magic written @ 0x%llx -> PSCI SYSTEM_RESET2 warm reset\n",
-          SHARKY_DUALBOOT_MAGIC_ADDR));
+  ShengClearDloadAndSdi ();
 
-  /* PSCI 1.1 SYSTEM_RESET2_AARCH64 (0xC4000012), reset_type=0 (SYSTEM_WARM_RESET) */
-  ShengWatchdogCall (0xC4000012ULL, 0, 0);
+  UINT64 WaitMs = 200ULL;
+  INT64  Rt = ShengWatchdogCall (BR_WDT_SET_TIME, WaitMs, WaitMs);
+  if (Rt != 0) {
+    WaitMs = 1000ULL;
+    Rt = ShengWatchdogCall (BR_WDT_SET_TIME, WaitMs, WaitMs);
+  }
+  INT64 Rc = ShengWatchdogCall (BR_WDT_CONTROL, BR_WDT_ENABLE, 0);
+  INT64 Rp = ShengWatchdogCall (BR_WDT_PING, 0, 0);
+  DEBUG ((DEBUG_ERROR, "[HYPEROS] Dualboot cookies @ 0x%llx/0x%llx; VIRT_WDT(%llu ms) rt=%lld rc=%lld rp=%lld\n",
+          SHARKY_DUALBOOT_COOKIE_A, SHARKY_DUALBOOT_COOKIE_B, WaitMs, Rt, Rc, Rp));
+  if (Rt == 0 && Rc == 0 && Rp == 0) {
+    gBS->Stall (4000000); /* Wait up to 4s for Gunyah VIRT_WDT warm reset */
+  }
+
+  /* Fallbacks (SDI already disabled above) */
+  ShengWatchdogCall (0xC4000012ULL, 0, 0); /* PSCI 1.1 SYSTEM_RESET2_AARCH64 warm reset */
+  ShengWatchdogCall (0x84000009ULL, 0, 0); /* PSCI 0.2 SYSTEM_RESET */
   gRT->ResetSystem (EfiResetWarm, EFI_SUCCESS, 0, NULL);
-  /* Fallback if platform PSCI lacks SYSTEM_RESET2 */
-  ShengWatchdogCall (0x84000009ULL, 0, 0);
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
 
@@ -179,7 +259,7 @@ ShengLocateGop (VOID)
 }
 
 /* Completely hide/clear the entire display to pure solid black (0x00000000)
- * before booting Windows or rebooting to HyperOS. */
+ * before booting Windows/Linux or rebooting to HyperOS. */
 STATIC VOID
 ShengClearScreenToBlack (IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop)
 {
@@ -195,7 +275,6 @@ ShengClearScreenToBlack (IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop)
       Stride = Width;
     }
 
-    /* 1. Direct framebuffer zero-fill + cache writeback across entire FrameBufferSize */
     if (Gop->Mode->FrameBufferBase != 0 && Gop->Mode->FrameBufferSize > 0 &&
         Gop->Mode->Info->PixelFormat != PixelBltOnly) {
       UINTN ExpectedBytes = (UINTN)Height * (UINTN)Stride * sizeof (UINT32);
@@ -213,7 +292,6 @@ ShengClearScreenToBlack (IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop)
       WriteBackDataCacheRange ((VOID *)(UINTN)Gop->Mode->FrameBufferBase, (UINTN)Gop->Mode->FrameBufferSize);
     }
 
-    /* 2. GOP Blt solid black video fill (also covers PixelBltOnly displays) */
     if (Width > 0 && Height > 0 && Gop->Blt != NULL) {
       EFI_GRAPHICS_OUTPUT_BLT_PIXEL BlackPixel;
       ZeroMem (&BlackPixel, sizeof (BlackPixel));
@@ -232,7 +310,6 @@ ShengClearScreenToBlack (IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop)
     }
   }
 
-  /* 3. Reset UEFI text console state to black */
   if (gST != NULL && gST->ConOut != NULL) {
     gST->ConOut->EnableCursor (gST->ConOut, FALSE);
     gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
@@ -340,15 +417,100 @@ ShengSetUfsBootLun (IN SHARKY_SLOT TargetSlot)
   return Result;
 }
 
-/* Reliable HyperOS boot (1:1 Qualcomm SM8550 bootctrl / fastboot set_active):
- * 1. Inspect raw 4K-sector UFS LUN GPTs to locate LUN containing boot_a & boot_b.
- * 2. Read first 4096 bytes of boot_a & boot_b to classify UEFI-sheng vs stock HyperOS.
- * 3. If active slot is UEFI-sheng and inactive slot is stock HyperOS:
- *    a) Swap PartitionTypeGUIDs (77036cd4-... <-> real active GUIDs) and update
- *       *_a / *_b GPT attributes across all 4K UFS LUNs (Primary + Backup GPTs + CRC32s).
- *    b) Update UFS hardware attribute bBootLunEn (1 = Boot LU A / xbl_a, 2 = Boot LU B / xbl_b).
- *    If active slot is already stock HyperOS (`fastboot boot UEFI-sheng.img`), leave GPT & UFS untouched.
- * 4. Clear misc BCB ("") on LUN 0 LBA 1024 and issue PSCI SYSTEM_RESET + EfiResetCold. */
+/* Probe UFS LUN 4 boot_a / boot_b to determine HyperOS/Android availability and header os_version. */
+STATIC VOID
+ShengProbeAndroidSlot (
+  OUT SHARKY_SWITCH_DECISION *OutDecision,
+  OUT UINT32                 *OutOsVersion
+  )
+{
+  if (OutDecision != NULL)  { *OutDecision  = SharkySwitchNoAction; }
+  if (OutOsVersion != NULL) { *OutOsVersion = 0U; }
+
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) ||
+      Handles == NULL || HandleCount == 0) {
+    return;
+  }
+
+  UINTN  EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
+  UINT8 *PrimHdr    = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *BootHdrA   = AllocateZeroPool (2U * SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *BootHdrB   = AllocateZeroPool (2U * SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *Entries    = AllocateZeroPool (EntriesBufSz);
+
+  if (PrimHdr != NULL && BootHdrA != NULL && BootHdrB != NULL && Entries != NULL) {
+    for (UINTN I = 0; I < HandleCount; I++) {
+      EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+          BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+          BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+          BlkIo->Media->LastBlock < 32ULL) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+        continue;
+      }
+      UINT32 Hsz = 0, Npe = 0;
+      UINT64 AltLba = 0, Pelba = 0;
+      if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+      UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+      if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock ||
+          EntryBlocks * SHARKY_GPT_SECTOR_SIZE > EntriesBufSz) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE), Entries))) {
+        continue;
+      }
+      if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+      SHARKY_GPT_BOOT_INFO BootA, BootB;
+      if (!SharkyFindBootAbEntries (Entries, Npe, &BootA, &BootB)) {
+        continue;
+      }
+      SHARKY_SLOT ActiveSlot = SharkyDetectActiveSlot (BootA.Attributes, BootB.Attributes);
+      SHARKY_BOOTIMG_KIND KindA = SharkyBootImgUnknown;
+      SHARKY_BOOTIMG_KIND KindB = SharkyBootImgUnknown;
+      UINT32 OsVerA = 0U, OsVerB = 0U;
+
+      if (BootA.StartLba > 0ULL && BootA.StartLba + 1ULL <= BlkIo->Media->LastBlock &&
+          !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, BootA.StartLba, 2U * SHARKY_GPT_SECTOR_SIZE, BootHdrA))) {
+        KindA  = SharkyClassifyBootImage (BootHdrA, BootHdrA + SHARKY_GPT_SECTOR_SIZE);
+        OsVerA = SharkyReadLe32 (BootHdrA + 16U);
+      }
+      if (BootB.StartLba > 0ULL && BootB.StartLba + 1ULL <= BlkIo->Media->LastBlock &&
+          !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, BootB.StartLba, 2U * SHARKY_GPT_SECTOR_SIZE, BootHdrB))) {
+        KindB  = SharkyClassifyBootImage (BootHdrB, BootHdrB + SHARKY_GPT_SECTOR_SIZE);
+        OsVerB = SharkyReadLe32 (BootHdrB + 16U);
+      }
+
+      SHARKY_SWITCH_DECISION Dec = SharkyDecideHyperOsSlotSwitch (ActiveSlot, KindA, KindB);
+      if (OutDecision != NULL) { *OutDecision = Dec; }
+      if (OutOsVersion != NULL) {
+        if (Dec == SharkySwitchToSlotA || (ActiveSlot == SharkySlotA && (Dec == SharkySwitchWarmDualboot || Dec == SharkySwitchAlreadyHyperOs))) {
+          *OutOsVersion = OsVerA;
+        } else if (Dec == SharkySwitchToSlotB || (ActiveSlot == SharkySlotB && (Dec == SharkySwitchWarmDualboot || Dec == SharkySwitchAlreadyHyperOs))) {
+          *OutOsVersion = OsVerB;
+        }
+      }
+      break;
+    }
+  }
+
+  if (PrimHdr != NULL)  { FreePool (PrimHdr); }
+  if (BootHdrA != NULL) { FreePool (BootHdrA); }
+  if (BootHdrB != NULL) { FreePool (BootHdrB); }
+  if (Entries != NULL)  { FreePool (Entries); }
+  FreePool (Handles);
+}
+
+/* Reliable HyperOS boot:
+ *   - Single-slot BootShim.Dualboot -> dual Bank-0 cookies + SDI disable + Gunyah VIRT_WDT warm reset
+ *   - Legacy dual-slot fallback -> 1:1 Qualcomm ABL GPT TypeGUID/Attr swap + UFS bBootLunEn + cold reset */
 STATIC VOID
 ShengBootHyperOs (VOID)
 {
@@ -367,7 +529,6 @@ ShengBootHyperOs (VOID)
     if (PrimHdr != NULL && BakHdr != NULL && BootHdrBuf != NULL && Entries != NULL) {
       SHARKY_SWITCH_DECISION Decision = SharkySwitchNoAction;
 
-      /* Pass 1: Locate the LUN holding boot_a and boot_b and classify both slots (Page 0 + Page 1) */
       for (UINTN I = 0; I < HandleCount; I++) {
         EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
         if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
@@ -421,7 +582,6 @@ ShengBootHyperOs (VOID)
       if (Decision == SharkySwitchWarmDualboot) {
         UseWarmDualboot = TRUE;
       } else if (Decision == SharkySwitchToSlotA || Decision == SharkySwitchToSlotB) {
-        /* Legacy dual-slot fallback: switch *_a / *_b slot flags across ALL raw 4K UFS LUNs */
         SHARKY_SLOT TargetSlot = (Decision == SharkySwitchToSlotA) ? SharkySlotA : SharkySlotB;
         for (UINTN I = 0; I < HandleCount; I++) {
           EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
@@ -471,23 +631,14 @@ ShengBootHyperOs (VOID)
             continue;
           }
 
-          EFI_STATUS St1 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
-          EFI_STATUS St2 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
-          EFI_STATUS St3 = EFI_SUCCESS;
-          EFI_STATUS St4 = EFI_SUCCESS;
+          (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
+          (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
           if (BakValid) {
-            St3 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
-            St4 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
+            (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
+            (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
           }
           BlkIo->FlushBlocks (BlkIo);
-          DEBUG ((DEBUG_ERROR, "[HYPEROS] LUN[%u] switched %u entries (TypeGUID+Attr) -> slot %a (w=%r/%r/%r/%r)\n",
-                  (UINT32)I, Modified, (TargetSlot == SharkySlotA) ? "a" : "b", St1, St2, St3, St4));
-          (VOID)St1;
-          (VOID)St2;
-          (VOID)St3;
-          (VOID)St4;
         }
-        /* Switch UFS hardware bBootLunEn (1 = xbl_a on LUN1, 2 = xbl_b on LUN2) */
         (VOID)ShengSetUfsBootLun (TargetSlot);
       }
     }
@@ -500,10 +651,8 @@ ShengBootHyperOs (VOID)
   }
 
   if (UseWarmDualboot) {
-    /* Single-slot multi-OS: write warm-reboot magic & warm-reset into HyperOS in the SAME slot */
     ShengWarmRebootToHyperOs ();
   } else {
-    /* Legacy dual-slot or fastboot boot: clear misc BCB ("") and perform cold PSCI reset */
     ShengBcbReboot ("");
   }
   for (;;) {
@@ -511,10 +660,8 @@ ShengBootHyperOs (VOID)
   }
 }
 
-/* Auto-refresh active Windows boot_a GPT attributes (tries_remaining=7, successful=1)
- * ONLY when slot A is active, boot_a holds UEFI-sheng, and we are about to boot Windows.
- * Prevents Qualcomm ABL from marking boot_a unbootable after 7 Windows reboots.
- * Steady-state boots perform zero UFS writes; NEVER modifies slot B or PMIC SDAM. */
+/* Auto-refresh active UEFI/Dualboot slot GPT attributes (tries_remaining=7, successful=1)
+ * before booting Windows/Linux so ABL never marks the active slot unbootable after 7 boots. */
 STATIC VOID
 ShengRefreshActiveSlotABootAttrs (VOID)
 {
@@ -536,7 +683,6 @@ ShengRefreshActiveSlotABootAttrs (VOID)
     BOOLEAN NeedRefresh = FALSE;
     SHARKY_SLOT RefreshSlot = SharkySlotNone;
 
-    /* Pass 1: Confirm active slot (A or B) holds UEFI-sheng and needs tries/successful refresh */
     for (UINTN I = 0; I < HandleCount; I++) {
       EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
       if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
@@ -578,13 +724,10 @@ ShengRefreshActiveSlotABootAttrs (VOID)
       if (SharkyShouldRefreshActiveUefiSlot (ActiveSlot, ActiveBoot->Attributes, ActiveKind)) {
         NeedRefresh = TRUE;
         RefreshSlot = ActiveSlot;
-        DEBUG ((DEBUG_ERROR, "[SLOT-GUARD] boot_%a attr=0x%016llx -> refreshing active slot (tries=7, ok=1)\n",
-                (ActiveSlot == SharkySlotB) ? "b" : "a", ActiveBoot->Attributes));
       }
       break;
     }
 
-    /* Pass 2: Refresh ONLY active UEFI slot entries across 4K UFS LUNs (Primary + Backup GPT) */
     if (NeedRefresh && (RefreshSlot == SharkySlotA || RefreshSlot == SharkySlotB)) {
       for (UINTN I = 0; I < HandleCount; I++) {
         EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
@@ -634,18 +777,13 @@ ShengRefreshActiveSlotABootAttrs (VOID)
           continue;
         }
 
-        EFI_STATUS St1 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
-        EFI_STATUS St2 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
-        EFI_STATUS St3 = EFI_SUCCESS;
-        EFI_STATUS St4 = EFI_SUCCESS;
+        (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
+        (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
         if (BakValid) {
-          St3 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
-          St4 = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
+          (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
+          (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
         }
         BlkIo->FlushBlocks (BlkIo);
-        DEBUG ((DEBUG_ERROR, "[SLOT-GUARD] LUN[%u] refreshed %u slot_%a entries (w=%r/%r/%r/%r)\n",
-                (UINT32)I, Modified, (RefreshSlot == SharkySlotB) ? "b" : "a", St1, St2, St3, St4));
-        (VOID)St1; (VOID)St2; (VOID)St3; (VOID)St4;
       }
     }
   }
@@ -681,62 +819,282 @@ ShengPollKey (OUT EFI_INPUT_KEY *Key)
   return FALSE;
 }
 
-STATIC CONST CHAR16 *
-ShengEntryLabel (IN SHARKY_MENU_ENTRY_ID Entry)
+/* ---------- Dynamic Multi-OS Discovery ---------- */
+
+typedef enum {
+  SharkyActionEfi      = 0,
+  SharkyActionHyperOs  = 1,
+  SharkyActionFastboot = 2
+} SHARKY_ENTRY_ACTION;
+
+typedef struct {
+  SHARKY_ENTRY_ACTION Action;
+  CHAR8               Label[SHARKY_MENU_LABEL_MAX];
+  EFI_HANDLE          FsHandle;
+  UINT32              FsIndex;
+  CHAR16              EfiPath[SHARKY_CFG_PATH_CAP];
+  CHAR8               EfiPathAscii[SHARKY_CFG_PATH_CAP];
+} SHARKY_MENU_ITEM;
+
+typedef struct {
+  CHAR8 Label[SHARKY_MENU_LABEL_MAX];
+  CHAR8 EfiPath[SHARKY_CFG_PATH_CAP];
+} SHARKY_NVRAM_HINT;
+
+STATIC VOID
+ShengUtf16ToAscii (IN CONST CHAR16 *Src, OUT CHAR8 *Dst, IN UINTN DstCap)
 {
-  switch (Entry) {
-    case SharkyEntryWindows:  return L"Windows";
-    case SharkyEntryHyperOs:  return L"HyperOS";
-    case SharkyEntryLinux:    return L"Linux";
-    case SharkyEntryFastboot: return L"Fastboot";
-    default:                  return L"Windows";
+  if (Dst == NULL || DstCap == 0) { return; }
+  UINTN I = 0;
+  if (Src != NULL) {
+    while (Src[I] != L'\0' && I + 1 < DstCap) {
+      CHAR16 Ch = Src[I];
+      Dst[I] = (Ch >= 0x20 && Ch <= 0x7E) ? (CHAR8)Ch : '?';
+      I++;
+    }
   }
+  Dst[I] = '\0';
 }
 
-/* Full-screen GOP 5-second Single-Slot Multi-OS Sharky Boot Menu:
- *   Dynamic entries:
- *     - Windows  (when Windows/WinPE EFI loader is present)
- *     - HyperOS  (always present; warm-reboots in the SAME slot under BootShim.Dualboot)
- *     - Linux    (auto-detected when any ARM64 Linux EFI loader exists on FAT32 ESP)
- *     - Fastboot (always present; safe Android misc BCB "bootonce-bootloader")
- *   Vol+/Up & Vol-/Down cycle entries, Power/Enter confirms.
- *   Completely clears the entire framebuffer to pure black before booting. */
-STATIC SHARKY_MENU_ENTRY_ID
-ShengShowBootMenu (
-  IN BOOLEAN HasWin11,
-  IN BOOLEAN HasWinPe,
-  IN BOOLEAN HasLinux
+STATIC VOID
+ShengAsciiToUtf16 (IN CONST CHAR8 *Src, OUT CHAR16 *Dst, IN UINTN DstCap)
+{
+  if (Dst == NULL || DstCap == 0) { return; }
+  UINTN I = 0;
+  if (Src != NULL) {
+    while (Src[I] != '\0' && I + 1 < DstCap) {
+      Dst[I] = (CHAR16)(UINT8)Src[I];
+      I++;
+    }
+  }
+  Dst[I] = L'\0';
+}
+
+STATIC BOOLEAN
+ShengFileExistsOnRoot (IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *Path)
+{
+  EFI_FILE_PROTOCOL *File = NULL;
+  if (Root == NULL || Path == NULL || Path[0] == L'\0') { return FALSE; }
+  if (!EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0))) {
+    File->Close (File);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+STATIC UINTN
+ShengReadSmallFile (IN EFI_FILE_PROTOCOL *Root, IN CONST CHAR16 *Path, OUT UINT8 *Buf, IN UINTN MaxBytes)
+{
+  EFI_FILE_PROTOCOL *File = NULL;
+  if (Root == NULL || Path == NULL || Buf == NULL || MaxBytes == 0) { return 0; }
+  if (EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0))) {
+    return 0;
+  }
+  UINTN ReadSz = MaxBytes;
+  EFI_STATUS St = File->Read (File, &ReadSz, Buf);
+  File->Close (File);
+  return EFI_ERROR (St) ? 0 : ReadSz;
+}
+
+/* Read UEFI NVRAM BootOrder + Boot#### descriptions & file paths as dynamic label hints. */
+STATIC UINT32
+ShengLoadNvramBootHints (OUT SHARKY_NVRAM_HINT *Hints, IN UINT32 MaxHints)
+{
+  if (Hints == NULL || MaxHints == 0 || gRT == NULL) { return 0U; }
+  UINT16 BootOrder[32];
+  UINTN  OrderSz = sizeof (BootOrder);
+  if (EFI_ERROR (gRT->GetVariable (L"BootOrder", &gEfiGlobalVariableGuid, NULL, &OrderSz, BootOrder))) {
+    return 0U;
+  }
+  UINTN OrderCount = OrderSz / sizeof (UINT16);
+  UINT32 Found = 0U;
+  UINT8 *OptBuf = AllocatePool (2048);
+  if (OptBuf == NULL) { return 0U; }
+
+  for (UINTN I = 0; I < OrderCount && Found < MaxHints; I++) {
+    CHAR16 VarName[16];
+    UnicodeSPrint (VarName, sizeof (VarName), L"Boot%04X", BootOrder[I]);
+    UINTN OptSz = 2048;
+    if (EFI_ERROR (gRT->GetVariable (VarName, &gEfiGlobalVariableGuid, NULL, &OptSz, OptBuf)) || OptSz < 10) {
+      continue;
+    }
+    UINT16 FpLen = *(UINT16 *)(OptBuf + 4);
+    CONST CHAR16 *Desc = (CONST CHAR16 *)(OptBuf + 6);
+    UINTN DescChars = 0;
+    while ((6 + (DescChars + 1) * 2) <= OptSz && Desc[DescChars] != L'\0') {
+      DescChars++;
+    }
+    UINTN DpOff = 6 + (DescChars + 1) * 2;
+    if (DescChars == 0 || DpOff + FpLen > OptSz) {
+      continue;
+    }
+    /* Walk EFI_DEVICE_PATH nodes looking for MEDIA_FILEPATH_DP (Type=4, SubType=4) */
+    UINTN Pos = DpOff;
+    UINTN End = DpOff + FpLen;
+    while (Pos + 4 <= End) {
+      UINT8  Type = OptBuf[Pos + 0];
+      UINT8  Sub  = OptBuf[Pos + 1];
+      UINT16 Len  = *(UINT16 *)(OptBuf + Pos + 2);
+      if (Len < 4 || Pos + Len > End || Type == 0x7F) {
+        break;
+      }
+      if (Type == 4 && Sub == 4 && Len > 6) {
+        ShengUtf16ToAscii (Desc, Hints[Found].Label, sizeof (Hints[Found].Label));
+        ShengUtf16ToAscii ((CONST CHAR16 *)(OptBuf + Pos + 4), Hints[Found].EfiPath, sizeof (Hints[Found].EfiPath));
+        if (Hints[Found].Label[0] != '\0' && Hints[Found].EfiPath[0] != '\0') {
+          Found++;
+        }
+        break;
+      }
+      Pos += Len;
+    }
+  }
+  FreePool (OptBuf);
+  return Found;
+}
+
+STATIC CONST CHAR8 *
+ShengFindNvramLabelForPath (IN CONST SHARKY_NVRAM_HINT *Hints, IN UINT32 HintCount, IN CONST CHAR8 *EfiPath)
+{
+  for (UINT32 I = 0; I < HintCount; I++) {
+    CONST CHAR8 *Hp = Hints[I].EfiPath;
+    CONST CHAR8 *Ep = EfiPath;
+    if (Hp[0] == '\\') { Hp++; }
+    if (Ep[0] == '\\') { Ep++; }
+    if (SharkyStrCaseEq (Hp, Ep)) {
+      return Hints[I].Label;
+    }
+  }
+  return NULL;
+}
+
+STATIC BOOLEAN
+ShengHasEfiPathAlready (IN CONST SHARKY_MENU_ITEM *Items, IN UINT32 Count, IN CONST CHAR8 *EfiPath)
+{
+  CONST CHAR8 *Ep = (EfiPath[0] == '\\') ? (EfiPath + 1) : EfiPath;
+  for (UINT32 I = 0; I < Count; I++) {
+    if (Items[I].Action != SharkyActionEfi) { continue; }
+    CONST CHAR8 *Ip = (Items[I].EfiPathAscii[0] == '\\') ? (Items[I].EfiPathAscii + 1) : Items[I].EfiPathAscii;
+    if (SharkyStrCaseEq (Ip, Ep)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+STATIC VOID
+ShengAddEfiEntry (
+  IN OUT SHARKY_MENU_ITEM *Items,
+  IN OUT UINT32           *Count,
+  IN     UINT32            MaxItems,
+  IN     EFI_HANDLE        FsHandle,
+  IN     UINT32            FsIndex,
+  IN     CONST CHAR8      *Label,
+  IN     CONST CHAR8      *EfiPathAscii
+  )
+{
+  if (*Count >= MaxItems || Label == NULL || Label[0] == '\0' || EfiPathAscii == NULL || EfiPathAscii[0] == '\0') {
+    return;
+  }
+  if (ShengHasEfiPathAlready (Items, *Count, EfiPathAscii)) {
+    return;
+  }
+  SHARKY_MENU_ITEM *It = &Items[*Count];
+  ZeroMem (It, sizeof (*It));
+  It->Action   = SharkyActionEfi;
+  It->FsHandle = FsHandle;
+  It->FsIndex  = FsIndex;
+  SharkyCopyLabel (It->Label, sizeof (It->Label), Label);
+  SharkyStrCopy (It->EfiPathAscii, sizeof (It->EfiPathAscii), EfiPathAscii);
+  ShengAsciiToUtf16 (EfiPathAscii, It->EfiPath, SHARKY_CFG_PATH_CAP);
+  (*Count)++;
+}
+
+/* Score candidate .efi binary names inside \EFI\<Vendor>\ (higher = better primary bootloader). */
+STATIC UINT32
+ShengScoreEfiBinary (IN CONST CHAR8 *Name)
+{
+  if (!SharkyStrEndsWithCase (Name, ".efi")) { return 0U; }
+  /* Skip helper/fallback/memory-test utilities */
+  if (SharkyStrCaseEq (Name, "fbaa64.efi") || SharkyStrCaseEq (Name, "mmaa64.efi") ||
+      SharkyStrCaseContains (Name, "memtest") || SharkyStrCaseContains (Name, "bootmgr")) {
+    return 0U;
+  }
+  if (SharkyStrCaseEq (Name, "bootmgfw.efi"))         { return 100U; }
+  if (SharkyStrCaseEq (Name, "shimaa64.efi"))         { return 90U; }
+  if (SharkyStrCaseEq (Name, "grubaa64.efi"))         { return 85U; }
+  if (SharkyStrCaseEq (Name, "systemd-bootaa64.efi")) { return 80U; }
+  if (SharkyStrCaseEq (Name, "refind_aa64.efi"))      { return 75U; }
+  if (SharkyStrCaseEq (Name, "bootaa64.efi"))         { return 70U; }
+  if (SharkyStrCaseContains (Name, "grub"))           { return 60U; }
+  if (SharkyStrCaseContains (Name, "shim"))           { return 55U; }
+  return 20U;
+}
+
+/* Find the best primary .efi file inside an open directory handle. */
+STATIC BOOLEAN
+ShengFindBestEfiInDir (IN EFI_FILE_PROTOCOL *Dir, OUT CHAR8 *OutFileName, IN UINT32 Cap)
+{
+  if (Dir == NULL || OutFileName == NULL || Cap == 0) { return FALSE; }
+  OutFileName[0] = '\0';
+  UINT32 BestScore = 0U;
+  UINTN  InfoCap = 512;
+  UINT8 *InfoBuf = AllocatePool (InfoCap);
+  if (InfoBuf == NULL) { return FALSE; }
+
+  for (UINT32 Guard = 0; Guard < 64U; Guard++) {
+    UINTN Sz = InfoCap;
+    EFI_STATUS St = Dir->Read (Dir, &Sz, InfoBuf);
+    if (EFI_ERROR (St) || Sz == 0) { break; }
+    EFI_FILE_INFO *Info = (EFI_FILE_INFO *)InfoBuf;
+    if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0) { continue; }
+    CHAR8 Name[64];
+    ShengUtf16ToAscii (Info->FileName, Name, sizeof (Name));
+    UINT32 Score = ShengScoreEfiBinary (Name);
+    if (Score > BestScore) {
+      BestScore = Score;
+      SharkyStrCopy (OutFileName, Cap, Name);
+    }
+  }
+  FreePool (InfoBuf);
+  return (BestScore > 0U);
+}
+
+/* Full-screen GOP Sharky Boot Menu using dynamic Inter ASCII labels. */
+STATIC UINT32
+ShengShowDynamicBootMenu (
+  IN CONST SHARKY_MENU_ITEM *Items,
+  IN UINT32                  ItemCount,
+  IN UINT32                  DefaultIndex,
+  IN UINT32                  TimeoutSec,
+  IN BOOLEAN                 AutoBootImmediate
   )
 {
   EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = ShengLocateGop ();
-
-  /* In automated WinPE-only staging (no Windows 11 or Linux installed yet), boot WinPE immediately */
-  if (!HasWin11 && HasWinPe && !HasLinux) {
+  if (ItemCount == 0U) {
     ShengClearScreenToBlack (Gop);
-    return SharkyEntryWindows;
+    return 0U;
+  }
+  if (DefaultIndex >= ItemCount) {
+    DefaultIndex = 0U;
+  }
+  if (AutoBootImmediate) {
+    ShengClearScreenToBlack (Gop);
+    return DefaultIndex;
   }
 
-  SHARKY_MENU_ENTRY_ID Entries[SHARKY_MENU_MAX_ITEMS];
-  UINT32 ItemCount = 0U;
-  if (HasWin11 || HasWinPe) {
-    Entries[ItemCount++] = SharkyEntryWindows;
+  CONST CHAR8 *LabelPtrs[SHARKY_MENU_MAX_ITEMS];
+  for (UINT32 I = 0U; I < ItemCount && I < SHARKY_MENU_MAX_ITEMS; I++) {
+    LabelPtrs[I] = Items[I].Label;
   }
-  Entries[ItemCount++] = SharkyEntryHyperOs;
-  if (HasLinux) {
-    Entries[ItemCount++] = SharkyEntryLinux;
-  }
-  Entries[ItemCount++] = SharkyEntryFastboot;
 
   if (gST != NULL && gST->ConOut != NULL) {
     gST->ConOut->EnableCursor (gST->ConOut, FALSE);
   }
 
-  /* Drain any stale keystrokes buffered during early firmware init */
   for (UINTN Drain = 0; Drain < 16; Drain++) {
     EFI_INPUT_KEY Junk;
-    if (!ShengPollKey (&Junk)) {
-      break;
-    }
+    if (!ShengPollKey (&Junk)) { break; }
   }
 
   SHARKY_FB Fb;
@@ -750,9 +1108,7 @@ ShengShowBootMenu (
     UINT32 Width  = Gop->Mode->Info->HorizontalResolution;
     UINT32 Height = Gop->Mode->Info->VerticalResolution;
     UINT32 Stride = Gop->Mode->Info->PixelsPerScanLine;
-    if (Stride < Width) {
-      Stride = Width;
-    }
+    if (Stride < Width) { Stride = Width; }
 
     BOOLEAN DirectOk = FALSE;
     SHARKY_PIXEL_FORMAT PixFmt = SharkyPixelBgrx;
@@ -800,21 +1156,21 @@ ShengShowBootMenu (
     }
   }
 
-  UINT32  Selected = 0U;          /* Default = entry 0 (Windows if present, else HyperOS) */
-  BOOLEAN Countdown = TRUE;
-  UINT32  ElapsedSlices = 0U;     /* 100 slices * 50ms = 5.0 seconds */
-  CONST UINT32 TotalSlices = 100U;
+  UINT32  Selected = DefaultIndex;
+  BOOLEAN Countdown = (TimeoutSec > 0U);
+  UINT32  ElapsedSlices = 0U;
+  UINT32  TotalSlices = TimeoutSec * 20U; /* 50ms per slice */
   SHARKY_MENU_LAYOUT Layout;
   ZeroMem (&Layout, sizeof (Layout));
 
   if (UseGop) {
-    SharkyMenuRenderFullEx (&Fb, ItemCount, Entries, Selected, 1000U, &Layout);
+    SharkyMenuRenderDynamic (&Fb, ItemCount, LabelPtrs, Selected, Countdown ? 1000U : 0U, &Layout);
     ShengPresentMenu (Gop, &Fb, UseBltOnly, NULL);
   } else if (gST != NULL && gST->ConOut != NULL) {
     gST->ConOut->ClearScreen (gST->ConOut);
     Print (L"\r\n  Sharky Boot Menu\r\n\r\n");
     for (UINT32 I = 0U; I < ItemCount; I++) {
-      Print (L"  %s %s\r\n", (I == Selected) ? L">" : L" ", ShengEntryLabel (Entries[I]));
+      Print (L"  %s %a\r\n", (I == Selected) ? L">" : L" ", Items[I].Label);
     }
   }
 
@@ -844,20 +1200,19 @@ ShengShowBootMenu (
           gST->ConOut->ClearScreen (gST->ConOut);
           Print (L"\r\n  Sharky Boot Menu\r\n\r\n");
           for (UINT32 I = 0U; I < ItemCount; I++) {
-            Print (L"  %s %s\r\n", (I == Selected) ? L">" : L" ", ShengEntryLabel (Entries[I]));
+            Print (L"  %s %a\r\n", (I == Selected) ? L">" : L" ", Items[I].Label);
           }
         }
       }
     }
 
-    gBS->Stall (50000); /* 50ms poll slice */
+    gBS->Stall (50000);
 
     if (Countdown) {
       ElapsedSlices++;
       if (ElapsedSlices >= TotalSlices) {
         goto chosen;
       }
-      /* Smoothly update the thin 3px bottom progress hairline every 100ms */
       if (UseGop && ((ElapsedSlices & 1U) == 0U)) {
         UINT32 ProgPermille = ((TotalSlices - ElapsedSlices) * 1000U) / TotalSlices;
         SharkyMenuRenderCards (&Fb, &Layout, Selected, ProgPermille);
@@ -872,19 +1227,8 @@ chosen:
     BltBuf = NULL;
   }
 
-  /* Completely wipe entire display to pure black BEFORE booting OS or rebooting */
   ShengClearScreenToBlack (Gop);
-
-  SHARKY_MENU_ENTRY_ID ChosenEntry = Entries[Selected];
-  if (ChosenEntry == SharkyEntryHyperOs) {
-    ShengBootHyperOs ();
-  } else if (ChosenEntry == SharkyEntryFastboot) {
-    ShengBcbReboot ("bootonce-bootloader");
-    for (;;) {
-      gBS->Stall (1000000);
-    }
-  }
-  return ChosenEntry;
+  return Selected;
 }
 
 STATIC UINTN
@@ -893,9 +1237,7 @@ ShengCountProtocol (IN EFI_GUID *Guid)
   UINTN       Count = 0;
   EFI_HANDLE  *Handles = NULL;
   if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, Guid, NULL, &Count, &Handles))) {
-    if (Handles != NULL) {
-      FreePool (Handles);
-    }
+    if (Handles != NULL) { FreePool (Handles); }
     return Count;
   }
   return 0;
@@ -947,19 +1289,6 @@ ShengTryBootFromAllFs (VOID)
   EFI_HANDLE  *UfsHandles = NULL;
   UINTN       HandleCount = 0;
   EFI_HANDLE  *Handles = NULL;
-  CONST CHAR16 *WinPaths[] = {
-    L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
-    L"\\EFI\\Boot\\bootaa64.efi"
-  };
-  CONST CHAR16 *LinuxPaths[] = {
-    L"\\EFI\\Linux\\grubaa64.efi",
-    L"\\EFI\\ubuntu\\grubaa64.efi",
-    L"\\EFI\\debian\\grubaa64.efi",
-    L"\\EFI\\fedora\\grubaa64.efi",
-    L"\\EFI\\arch\\grubaa64.efi",
-    L"\\EFI\\systemd\\systemd-bootaa64.efi",
-    L"\\EFI\\Boot\\grubaa64.efi"
-  };
 
   DEBUG ((DEBUG_ERROR, "[WIN] 1. Connecting UFS controller handle only (SID 0x60 preserved)...\n"));
   if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiUfsHostControllerProtocolGuid, NULL, &UfsHandleCount, &UfsHandles))) {
@@ -974,97 +1303,309 @@ ShengTryBootFromAllFs (VOID)
   UINTN ScsiCount = ShengCountProtocol (&gEfiExtScsiPassThruProtocolGuid);
   UINTN BlkCount  = ShengCountProtocol (&gEfiBlockIoProtocolGuid);
   UINTN FsCount   = ShengCountProtocol (&gEfiSimpleFileSystemProtocolGuid);
-
   DEBUG ((DEBUG_ERROR, "[WIN] 2. UFS=%u SCSI=%u BLK=%u FS=%u\n",
           (UINT32)UfsCount, (UINT32)ScsiCount, (UINT32)BlkCount, (UINT32)FsCount));
 
   ShengRepairAllUfsGptHeaders ();
 
-  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles);
-  if (EFI_ERROR (Status) || HandleCount == 0) {
-    DEBUG ((DEBUG_ERROR, "[WIN] No FAT32 SimpleFS mounted (Status=%r); presenting HyperOS/Fastboot menu...\n", Status));
-    (VOID)ShengShowBootMenu (FALSE, FALSE, FALSE);
-    return;
-  }
+  /* Dynamic OS discovery across all mounted FAT32 volumes + NVRAM + UFS boot slots */
+  SHARKY_BOOT_CFG Cfg;
+  SharkyInitBootCfg (&Cfg);
+
+  SHARKY_NVRAM_HINT NvHints[16];
+  UINT32 NvHintCount = ShengLoadNvramBootHints (NvHints, 16U);
+
+  SHARKY_MENU_ITEM Items[SHARKY_MENU_MAX_ITEMS];
+  UINT32 ItemCount = 0U;
+  /* Reserve 2 slots at the end for HyperOS/Android + Fastboot if present */
+  SHARKY_SWITCH_DECISION AndroidDec = SharkySwitchNoAction;
+  UINT32 AndroidOsVer = 0U;
+  ShengProbeAndroidSlot (&AndroidDec, &AndroidOsVer);
+  BOOLEAN HasAndroid = (AndroidDec != SharkySwitchNoAction);
+  UINT32  MaxEfiItems = SHARKY_MENU_MAX_ITEMS - (HasAndroid ? 2U : 1U);
 
   BOOLEAN HasWin11 = FALSE;
   BOOLEAN HasWinPe = FALSE;
-  BOOLEAN HasLinux = FALSE;
-  for (UINTN I = 0; I < HandleCount; I++) {
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
-    EFI_FILE_PROTOCOL *Root = NULL, *File = NULL;
-    if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) continue;
-    if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) continue;
-    if (!EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)WinPaths[0], EFI_FILE_MODE_READ, 0))) { HasWin11 = TRUE; File->Close (File); }
-    if (!EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)WinPaths[1], EFI_FILE_MODE_READ, 0))) { HasWinPe = TRUE; File->Close (File); }
-    for (UINTN L = 0; L < ARRAY_SIZE (LinuxPaths) && !HasLinux; L++) {
-      if (!EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)LinuxPaths[L], EFI_FILE_MODE_READ, 0))) {
-        HasLinux = TRUE;
-        File->Close (File);
+  BOOLEAN HasOtherEfi = FALSE;
+  EFI_HANDLE WinPeHandle = NULL;
+  UINT32     WinPeFsIdx  = 0U;
+  CHAR8      BlsSystemdTitle[SHARKY_MENU_LABEL_MAX];
+  BlsSystemdTitle[0] = '\0';
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles);
+  if (!EFI_ERROR (Status) && Handles != NULL && HandleCount > 0) {
+    /* Pass A: Read optional \sharky-boot.cfg + \loader\entries\*.conf across volumes */
+    UINT8 *Scratch = AllocatePool (65536);
+    if (Scratch != NULL) {
+      for (UINTN I = 0; I < HandleCount; I++) {
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+        EFI_FILE_PROTOCOL *Root = NULL;
+        if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) { continue; }
+        if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
+
+        UINTN CfgSz = ShengReadSmallFile (Root, L"\\sharky-boot.cfg", Scratch, 4096);
+        if (CfgSz > 0) {
+          SharkyParseBootCfg ((CONST CHAR8 *)Scratch, CfgSz, &Cfg);
+        }
+
+        /* Scan Boot Loader Specification \loader\entries\*.conf */
+        EFI_FILE_PROTOCOL *EntDir = NULL;
+        if (!EFI_ERROR (Root->Open (Root, &EntDir, L"\\loader\\entries", EFI_FILE_MODE_READ, 0))) {
+          UINT8 *InfoBuf = AllocatePool (512);
+          if (InfoBuf != NULL) {
+            for (UINT32 G = 0; G < 32U; G++) {
+              UINTN Sz = 512;
+              if (EFI_ERROR (EntDir->Read (EntDir, &Sz, InfoBuf)) || Sz == 0) { break; }
+              EFI_FILE_INFO *Info = (EFI_FILE_INFO *)InfoBuf;
+              if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0) { continue; }
+              CHAR8 FName[64];
+              ShengUtf16ToAscii (Info->FileName, FName, sizeof (FName));
+              if (!SharkyStrEndsWithCase (FName, ".conf")) { continue; }
+              CHAR16 ConfPath[128];
+              UnicodeSPrint (ConfPath, sizeof (ConfPath), L"\\loader\\entries\\%s", Info->FileName);
+              UINTN ConfSz = ShengReadSmallFile (Root, ConfPath, Scratch, 4096);
+              if (ConfSz > 0) {
+                CHAR8 Title[SHARKY_MENU_LABEL_MAX];
+                CHAR8 EfiP[SHARKY_CFG_PATH_CAP];
+                SharkyParseBlsEntryConf ((CONST CHAR8 *)Scratch, ConfSz, Title, sizeof (Title), EfiP, sizeof (EfiP));
+                if (Title[0] != '\0' && EfiP[0] != '\0') {
+                  CHAR16 EfiW[SHARKY_CFG_PATH_CAP];
+                  ShengAsciiToUtf16 (EfiP, EfiW, SHARKY_CFG_PATH_CAP);
+                  if (ShengFileExistsOnRoot (Root, EfiW)) {
+                    ShengAddEfiEntry (Items, &ItemCount, MaxEfiItems, Handles[I], (UINT32)I, Title, EfiP);
+                    HasOtherEfi = TRUE;
+                  }
+                } else if (Title[0] != '\0' && BlsSystemdTitle[0] == '\0') {
+                  SharkyStrCopy (BlsSystemdTitle, sizeof (BlsSystemdTitle), Title);
+                }
+              }
+            }
+            FreePool (InfoBuf);
+          }
+          EntDir->Close (EntDir);
+        }
+        Root->Close (Root);
       }
+
+      /* Pass B: Add verified custom entries from \sharky-boot.cfg */
+      for (UINT32 C = 0; C < Cfg.CustomCount && ItemCount < MaxEfiItems; C++) {
+        CHAR16 CustomW[SHARKY_CFG_PATH_CAP];
+        ShengAsciiToUtf16 (Cfg.Custom[C].EfiPath, CustomW, SHARKY_CFG_PATH_CAP);
+        for (UINTN I = 0; I < HandleCount; I++) {
+          EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+          EFI_FILE_PROTOCOL *Root = NULL;
+          if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) { continue; }
+          if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
+          BOOLEAN Exists = ShengFileExistsOnRoot (Root, CustomW);
+          Root->Close (Root);
+          if (Exists) {
+            ShengAddEfiEntry (Items, &ItemCount, MaxEfiItems, Handles[I], (UINT32)I, Cfg.Custom[C].Label, Cfg.Custom[C].EfiPath);
+            HasOtherEfi = TRUE;
+            break;
+          }
+        }
+      }
+
+      /* Pass C: Dynamically enumerate \EFI\<Vendor>\ on every mounted FAT32 volume
+       * (Windows first so default index 0 stays natural, then every other OS vendor dynamically) */
+      for (UINTN I = 0; I < HandleCount; I++) {
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+        EFI_FILE_PROTOCOL *Root = NULL;
+        if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) { continue; }
+        if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
+
+        if (ShengFileExistsOnRoot (Root, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi")) {
+          HasWin11 = TRUE;
+          CHAR8 WinLbl[SHARKY_MENU_LABEL_MAX];
+          WinLbl[0] = '\0';
+          if (Cfg.WindowsLabel[0] != '\0') {
+            SharkyStrCopy (WinLbl, sizeof (WinLbl), Cfg.WindowsLabel);
+          } else {
+            CONST CHAR8 *Nv = ShengFindNvramLabelForPath (NvHints, NvHintCount, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+            if (Nv != NULL && Nv[0] != '\0') {
+              SharkyStrCopy (WinLbl, sizeof (WinLbl), Nv);
+            } else {
+              UINTN BcdSz = ShengReadSmallFile (Root, L"\\EFI\\Microsoft\\Boot\\BCD", Scratch, 65536);
+              if (BcdSz == 0 || !SharkyExtractBcdWindowsLabel (Scratch, BcdSz, WinLbl, sizeof (WinLbl))) {
+                SharkyStrCopy (WinLbl, sizeof (WinLbl), "Windows");
+              }
+            }
+          }
+          ShengAddEfiEntry (Items, &ItemCount, MaxEfiItems, Handles[I], (UINT32)I, WinLbl, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+        }
+
+        if (!HasWinPe && ShengFileExistsOnRoot (Root, L"\\EFI\\Boot\\bootaa64.efi")) {
+          HasWinPe    = TRUE;
+          WinPeHandle = Handles[I];
+          WinPeFsIdx  = (UINT32)I;
+        }
+        Root->Close (Root);
+      }
+
+      /* Pass D: Dynamically scan ALL remaining \EFI\<DirName>\ subdirectories */
+      for (UINTN I = 0; I < HandleCount && ItemCount < MaxEfiItems; I++) {
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+        EFI_FILE_PROTOCOL *Root = NULL;
+        EFI_FILE_PROTOCOL *EfiDir = NULL;
+        if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) { continue; }
+        if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
+        if (!EFI_ERROR (Root->Open (Root, &EfiDir, L"\\EFI", EFI_FILE_MODE_READ, 0))) {
+          UINT8 *InfoBuf = AllocatePool (512);
+          if (InfoBuf != NULL) {
+            for (UINT32 G = 0; G < 64U && ItemCount < MaxEfiItems; G++) {
+              UINTN Sz = 512;
+              if (EFI_ERROR (EfiDir->Read (EfiDir, &Sz, InfoBuf)) || Sz == 0) { break; }
+              EFI_FILE_INFO *Info = (EFI_FILE_INFO *)InfoBuf;
+              if ((Info->Attribute & EFI_FILE_DIRECTORY) == 0) { continue; }
+              CHAR8 DirName[48];
+              ShengUtf16ToAscii (Info->FileName, DirName, sizeof (DirName));
+              if (DirName[0] == '.' || SharkyStrCaseEq (DirName, "Microsoft") || SharkyStrCaseEq (DirName, "Boot")) {
+                continue;
+              }
+              CHAR16 SubPathW[96];
+              UnicodeSPrint (SubPathW, sizeof (SubPathW), L"\\EFI\\%s", Info->FileName);
+              EFI_FILE_PROTOCOL *SubDir = NULL;
+              if (!EFI_ERROR (Root->Open (Root, &SubDir, SubPathW, EFI_FILE_MODE_READ, 0))) {
+                CHAR8 BinName[64];
+                if (ShengFindBestEfiInDir (SubDir, BinName, sizeof (BinName))) {
+                  CHAR8 FullPathA[SHARKY_CFG_PATH_CAP];
+                  AsciiSPrint (FullPathA, sizeof (FullPathA), "\\EFI\\%a\\%a", DirName, BinName);
+                  CHAR8 Lbl[SHARKY_MENU_LABEL_MAX];
+                  CONST CHAR8 *Nv = ShengFindNvramLabelForPath (NvHints, NvHintCount, FullPathA);
+                  if (Nv != NULL && Nv[0] != '\0') {
+                    SharkyStrCopy (Lbl, sizeof (Lbl), Nv);
+                  } else if (SharkyStrCaseEq (DirName, "systemd") && BlsSystemdTitle[0] != '\0') {
+                    SharkyStrCopy (Lbl, sizeof (Lbl), BlsSystemdTitle);
+                  } else {
+                    SharkyFormatVendorLabel (DirName, Lbl, sizeof (Lbl));
+                  }
+                  ShengAddEfiEntry (Items, &ItemCount, MaxEfiItems, Handles[I], (UINT32)I, Lbl, FullPathA);
+                  HasOtherEfi = TRUE;
+                }
+                SubDir->Close (SubDir);
+              }
+            }
+            FreePool (InfoBuf);
+          }
+          EfiDir->Close (EfiDir);
+        }
+        /* Standalone GRUB inside \EFI\Boot\grubaa64.efi if not already covered */
+        if (ItemCount < MaxEfiItems && ShengFileExistsOnRoot (Root, L"\\EFI\\Boot\\grubaa64.efi")) {
+          CONST CHAR8 *Nv = ShengFindNvramLabelForPath (NvHints, NvHintCount, "\\EFI\\Boot\\grubaa64.efi");
+          ShengAddEfiEntry (Items, &ItemCount, MaxEfiItems, Handles[I], (UINT32)I, (Nv != NULL) ? Nv : "Linux", "\\EFI\\Boot\\grubaa64.efi");
+          HasOtherEfi = TRUE;
+        }
+        Root->Close (Root);
+      }
+
+      /* Pass E: If no Windows 11 loader exists but WinPE / EFI fallback exists, add it */
+      if (!HasWin11 && HasWinPe && WinPeHandle != NULL && ItemCount < MaxEfiItems) {
+        CHAR8 FallbackLbl[SHARKY_MENU_LABEL_MAX];
+        SharkyStrCopy (FallbackLbl, sizeof (FallbackLbl), "Windows PE");
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+        EFI_FILE_PROTOCOL *Root = NULL;
+        if (!EFI_ERROR (gBS->HandleProtocol (WinPeHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) &&
+            !EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
+          if (!ShengFileExistsOnRoot (Root, L"\\sources\\boot.wim")) {
+            SharkyStrCopy (FallbackLbl, sizeof (FallbackLbl), "EFI Fallback");
+          }
+          Root->Close (Root);
+        }
+        ShengAddEfiEntry (Items, &ItemCount, MaxEfiItems, WinPeHandle, WinPeFsIdx, FallbackLbl, "\\EFI\\Boot\\bootaa64.efi");
+      }
+
+      FreePool (Scratch);
     }
-    Root->Close (Root);
   }
 
-  SHARKY_MENU_ENTRY_ID Chosen = ShengShowBootMenu (HasWin11, HasWinPe, HasLinux);
-  /* Refresh active UEFI/Dualboot slot tries_remaining=7 & successful=1 before chainloading OS */
+  /* Add dynamically-detected Android/HyperOS slot entry */
+  if (HasAndroid && ItemCount < SHARKY_MENU_MAX_ITEMS) {
+    SHARKY_MENU_ITEM *It = &Items[ItemCount++];
+    ZeroMem (It, sizeof (*It));
+    It->Action = SharkyActionHyperOs;
+    if (Cfg.AndroidLabel[0] != '\0') {
+      SharkyCopyLabel (It->Label, sizeof (It->Label), Cfg.AndroidLabel);
+    } else if (!SharkyFormatAndroidOsVersion (AndroidOsVer, It->Label, sizeof (It->Label))) {
+      SharkyCopyLabel (It->Label, sizeof (It->Label), "HyperOS");
+    }
+  }
+
+  /* Always provide safe Fastboot entry (misc BCB "bootonce-bootloader") */
+  if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
+    SHARKY_MENU_ITEM *It = &Items[ItemCount++];
+    ZeroMem (It, sizeof (*It));
+    It->Action = SharkyActionFastboot;
+    SharkyCopyLabel (It->Label, sizeof (It->Label), (Cfg.FastbootLabel[0] != '\0') ? Cfg.FastbootLabel : "Fastboot");
+  }
+
+  /* Resolve optional default= selection from \sharky-boot.cfg */
+  UINT32 DefaultIdx = 0U;
+  if (Cfg.DefaultMatch[0] != '\0') {
+    for (UINT32 I = 0U; I < ItemCount; I++) {
+      if (SharkyStrCaseContains (Items[I].Label, Cfg.DefaultMatch)) {
+        DefaultIdx = I;
+        break;
+      }
+    }
+  }
+
+  /* Preserve unattended WinPE staging fast-path when ONLY WinPE is staged (no Win11/Linux) */
+  BOOLEAN AutoWinPeFast = (!HasWin11 && HasWinPe && !HasOtherEfi && ItemCount > 0 && Items[0].Action == SharkyActionEfi);
+  UINT32 ChosenIdx = ShengShowDynamicBootMenu (Items, ItemCount, DefaultIdx, Cfg.TimeoutSec, AutoWinPeFast);
+  SHARKY_MENU_ITEM *Chosen = &Items[ChosenIdx];
+
+  if (Chosen->Action == SharkyActionHyperOs) {
+    if (Handles != NULL) { FreePool (Handles); }
+    ShengBootHyperOs ();
+    return;
+  }
+  if (Chosen->Action == SharkyActionFastboot) {
+    if (Handles != NULL) { FreePool (Handles); }
+    ShengBcbReboot ("bootonce-bootloader");
+    for (;;) { gBS->Stall (1000000); }
+  }
+
+  /* Refresh active UEFI/Dualboot slot tries_remaining=7 & successful=1 before chainloading EFI OS */
   ShengRefreshActiveSlotABootAttrs ();
 
-  CONST CHAR16 **TargetPaths = (Chosen == SharkyEntryLinux) ? LinuxPaths : WinPaths;
-  UINTN TargetCount = (Chosen == SharkyEntryLinux) ? ARRAY_SIZE (LinuxPaths) : ARRAY_SIZE (WinPaths);
-
-  for (UINTN P = 0; P < TargetCount; P++) {
-    for (UINTN I = 0; I < HandleCount; I++) {
-      EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
-      EFI_FILE_PROTOCOL               *Root = NULL;
-      EFI_FILE_PROTOCOL               *File = NULL;
-      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
-        continue;
-      }
-      if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
-        continue;
-      }
-      Status = Root->Open (Root, &File, (CHAR16 *)TargetPaths[P], EFI_FILE_MODE_READ, 0);
-      if (!EFI_ERROR (Status)) {
-        File->Close (File);
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+  EFI_FILE_PROTOCOL *Root = NULL;
+  if (Chosen->FsHandle != NULL &&
+      !EFI_ERROR (gBS->HandleProtocol (Chosen->FsHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) &&
+      !EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
 #if defined(SHENG_FASTBOOT_TEST_BUILD)
-        {
-          EFI_STATUS BcbSt = ShengWriteMiscBcb ("bootonce-bootloader");
-          DEBUG ((DEBUG_ERROR, "[WIN] Test build: wrote misc BCB 'bootonce-bootloader' -> %r\n", BcbSt));
-        }
-#endif
-        ShengFlushLogs (Root, (UINT32)I, TargetPaths[P], UfsCount, BlkCount);
-        Root->Close (Root);
-        EFI_DEVICE_PATH_PROTOCOL *DevPath = FileDevicePath (Handles[I], TargetPaths[P]);
-        EFI_HANDLE ImageHandle = NULL;
-        DEBUG ((DEBUG_ERROR, "[WIN] 3. Found %s on FS[%u], signaling ReadyToBoot (KEP) & LoadImage...\n", TargetPaths[P], (UINT32)I));
-        EfiSignalEventReadyToBoot ();
-        Status = gBS->LoadImage (TRUE, gImageHandle, DevPath, NULL, 0, &ImageHandle);
-        DEBUG ((DEBUG_ERROR, "[WIN] 4. LoadImage -> %r\n", Status));
-        if (!EFI_ERROR (Status)) {
-          DEBUG ((DEBUG_ERROR, "[WIN] 5. Calling StartImage...\n"));
-          Status = gBS->StartImage (ImageHandle, NULL, NULL);
-          DEBUG ((DEBUG_ERROR, "[WIN] 6. StartImage returned -> %r\n", Status));
-#if defined(SHENG_FASTBOOT_TEST_BUILD)
-          DEBUG ((DEBUG_ERROR, "[WIN] Test build: StartImage returned -> immediate reboot to Fastboot!\n"));
-          ShengBcbReboot ("bootonce-bootloader");
-#endif
-          gBS->Stall (15000000);
-        } else {
-          gBS->Stall (15000000);
-        }
-        if (DevPath != NULL) {
-          FreePool (DevPath);
-        }
-      } else {
-        Root->Close (Root);
-      }
+    {
+      EFI_STATUS BcbSt = ShengWriteMiscBcb ("bootonce-bootloader");
+      DEBUG ((DEBUG_ERROR, "[WIN] Test build: wrote misc BCB 'bootonce-bootloader' -> %r\n", BcbSt));
     }
-  }
-  DEBUG ((DEBUG_ERROR, "[WIN] ERR: Checked %u FS volumes, no matching EFI loader found! Pausing 15s...\n", (UINT32)HandleCount));
-#if defined(SHENG_FASTBOOT_TEST_BUILD)
-  ShengBcbReboot ("bootonce-bootloader");
 #endif
-  gBS->Stall (15000000);
-  FreePool (Handles);
+    ShengFlushLogs (Root, Chosen->FsIndex, Chosen->EfiPath, UfsCount, BlkCount);
+    Root->Close (Root);
+    EFI_DEVICE_PATH_PROTOCOL *DevPath = FileDevicePath (Chosen->FsHandle, Chosen->EfiPath);
+    EFI_HANDLE ImageHandle = NULL;
+    DEBUG ((DEBUG_ERROR, "[WIN] 3. Booting '%a' (%s) on FS[%u], ReadyToBoot & LoadImage...\n",
+            Chosen->Label, Chosen->EfiPath, Chosen->FsIndex));
+    EfiSignalEventReadyToBoot ();
+    Status = gBS->LoadImage (TRUE, gImageHandle, DevPath, NULL, 0, &ImageHandle);
+    DEBUG ((DEBUG_ERROR, "[WIN] 4. LoadImage -> %r\n", Status));
+    if (!EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "[WIN] 5. Calling StartImage...\n"));
+      Status = gBS->StartImage (ImageHandle, NULL, NULL);
+      DEBUG ((DEBUG_ERROR, "[WIN] 6. StartImage returned -> %r\n", Status));
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+      ShengBcbReboot ("bootonce-bootloader");
+#endif
+      gBS->Stall (15000000);
+    } else {
+      gBS->Stall (15000000);
+    }
+    if (DevPath != NULL) { FreePool (DevPath); }
+  } else {
+    DEBUG ((DEBUG_ERROR, "[WIN] ERR: Could not open chosen EFI volume; pausing 15s...\n"));
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+    ShengBcbReboot ("bootonce-bootloader");
+#endif
+    gBS->Stall (15000000);
+  }
+  if (Handles != NULL) { FreePool (Handles); }
 }

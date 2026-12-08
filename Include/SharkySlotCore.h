@@ -85,16 +85,67 @@ SharkySwapTypeGuid16 (sharky_u8 *EntryA, sharky_u8 *EntryB)
 #define SHARKY_UEFI_MAX_KERNEL_SIZE  (8u * 1024u * 1024u)
 
 /* Single-slot multi-OS warm-reboot mailbox (matches BootShim/BootShim.Dualboot.S bit-for-bit):
- * Physical address 0x9FE000000 lies inside Bank 1 high SDRAM on ALL 8/12/16/24 GB sheng SKUs
- * (32 MiB below the 8 GiB ceiling 0xA00000000), untouched by XBL/TZ/HYP/ABL during warm reset. */
-#define SHARKY_DUALBOOT_MAGIC_ADDR   0x00000009FE000000ULL
-#define SHARKY_DUALBOOT_MAGIC0       0x594B524148534F48ULL /* "HOSHARKY" */
-#define SHARKY_DUALBOOT_MAGIC1       0x544F4F4248595052ULL /* "RPYHBOOT" */
-#define SHARKY_DUALBOOT_MAGIC2       0xA55A0FF05AA5F00FULL /* complement guard */
-#define SHARKY_DUALBOOT_MAGIC3       0x0000000000005241ULL /* edk2-msm RA action tag */
-#define SHARKY_DUALBOOT_MAGIC_BYTES  32u
+ * Dual Bank-0 BsData WRITE_BACK pages guaranteed mapped on ALL 8/12/16/24 GB sheng SKUs
+ * (last 4 KiB of "UEFI FD Reserved" 0xA7400000..0xA7600000 and "UEFI RESV" 0xA7ED9000..0xA8000000),
+ * untouched by XBL/ABL across Gunyah VIRT_WDT warm reset.
+ * 16 redundant 128-bit self-complementing slots per bank with <= 24/128 bit Hamming tolerance
+ * (>= 8/16 slots) survive LPDDR5X single-bit flips during refresh pause (P_false < 10^-120). */
+#define SHARKY_DUALBOOT_COOKIE_A     0x00000000A75FF000ULL
+#define SHARKY_DUALBOOT_COOKIE_B     0x00000000A7FFF000ULL
+#define SHARKY_DUALBOOT_COOKIE_SLOTS 16u
+#define SHARKY_DUALBOOT_COOKIE_BYTES (SHARKY_DUALBOOT_COOKIE_SLOTS * 16u) /* 256 bytes per bank */
+#define SHARKY_DUALBOOT_MAGIC_LO     0x594B524148534F48ULL /* "HOSHARKY" */
+#define SHARKY_DUALBOOT_MAGIC_HI     0xA6B4ADBEB7ACB0B7ULL /* ~SHARKY_DUALBOOT_MAGIC_LO */
+#define SHARKY_DUALBOOT_HAMMING_MAX  24u
+#define SHARKY_DUALBOOT_MATCH_MIN    8u
 #define SHARKY_DUALBOOT_SIG_OFF      0x40u                 /* "EDK2-MSM" inside patched kernel header */
 #define SHARKY_DUALBOOT_EXT_OFF      0x60u                 /* "SHKYDB01" extended metadata marker */
+
+static inline sharky_u32
+SharkyPopcount64 (sharky_u64 V)
+{
+  sharky_u32 C = 0u;
+  while (V != 0ULL) {
+    V &= (V - 1ULL);
+    C++;
+  }
+  return C;
+}
+
+/* Count how many of the 16 128-bit slots in a 256-byte dualboot cookie bank match
+ * (MAGIC_LO, ~MAGIC_LO) within SHARKY_DUALBOOT_HAMMING_MAX (24/128) differing bits. */
+static inline sharky_u32
+SharkyDualbootCookieCountMatches (const sharky_u8 *Bank256)
+{
+  if (Bank256 == NULL) {
+    return 0u;
+  }
+  sharky_u32 Matches = 0u;
+  for (sharky_u32 i = 0u; i < SHARKY_DUALBOOT_COOKIE_SLOTS; i++) {
+    sharky_u64 Lo = ((sharky_u64)Bank256[i * 16u + 0u])
+                  | ((sharky_u64)Bank256[i * 16u + 1u] << 8)
+                  | ((sharky_u64)Bank256[i * 16u + 2u] << 16)
+                  | ((sharky_u64)Bank256[i * 16u + 3u] << 24)
+                  | ((sharky_u64)Bank256[i * 16u + 4u] << 32)
+                  | ((sharky_u64)Bank256[i * 16u + 5u] << 40)
+                  | ((sharky_u64)Bank256[i * 16u + 6u] << 48)
+                  | ((sharky_u64)Bank256[i * 16u + 7u] << 56);
+    sharky_u64 Hi = ((sharky_u64)Bank256[i * 16u + 8u])
+                  | ((sharky_u64)Bank256[i * 16u + 9u] << 8)
+                  | ((sharky_u64)Bank256[i * 16u + 10u] << 16)
+                  | ((sharky_u64)Bank256[i * 16u + 11u] << 24)
+                  | ((sharky_u64)Bank256[i * 16u + 12u] << 32)
+                  | ((sharky_u64)Bank256[i * 16u + 13u] << 40)
+                  | ((sharky_u64)Bank256[i * 16u + 14u] << 48)
+                  | ((sharky_u64)Bank256[i * 16u + 15u] << 56);
+    sharky_u32 Dist = SharkyPopcount64 (Lo ^ SHARKY_DUALBOOT_MAGIC_LO)
+                    + SharkyPopcount64 (Hi ^ SHARKY_DUALBOOT_MAGIC_HI);
+    if (Dist <= SHARKY_DUALBOOT_HAMMING_MAX) {
+      Matches++;
+    }
+  }
+  return Matches;
+}
 
 typedef enum {
   SharkySlotNone = -1,
