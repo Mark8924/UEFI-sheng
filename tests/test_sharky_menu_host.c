@@ -688,5 +688,43 @@ main (int argc, char **argv)
 
   free (Pixels);
   printf ("[PASS] Rendered 3048x2032 PPMs to %s\n", OutDir);
+
+  /* Verify SharkyMenuUpdateHairline() matches full card render byte-for-byte across
+   * countdown progress values while modifying ZERO pixels outside its tiny dirty rect. */
+  {
+    const uint32_t TW = 1524u, TH = 1016u;
+    size_t N = (size_t)TW * (size_t)TH;
+    uint32_t *Inc = (uint32_t *)calloc (N, sizeof (uint32_t));
+    uint32_t *Ref = (uint32_t *)calloc (N, sizeof (uint32_t));
+    uint32_t *Pre = (uint32_t *)calloc (N, sizeof (uint32_t));
+    assert (Inc != NULL && Ref != NULL && Pre != NULL);
+    SHARKY_FB FbInc = { Inc, TW, TH, TW, SharkyPixelBgrx };
+    SHARKY_FB FbRef = { Ref, TW, TH, TW, SharkyPixelBgrx };
+    SHARKY_MENU_LAYOUT L;
+    SharkyMenuRenderFull (&FbInc, 0u, 1000u, &L);
+    static const uint32_t Progs[4] = { 750u, 500u, 120u, 0u };
+    for (size_t pi = 0u; pi < 4u; pi++) {
+      memcpy (Pre, Inc, N * sizeof (uint32_t));
+      SHARKY_RECT Dirty;
+      SharkyMenuUpdateHairline (&FbInc, &L, 0u, Progs[pi], &Dirty);
+      assert (Dirty.W > 0 && Dirty.H > 0 && Dirty.H <= 16);
+      SharkyMenuRenderFull (&FbRef, 0u, Progs[pi], NULL);
+      for (uint32_t y = 0u; y < TH; y++) {
+        for (uint32_t x = 0u; x < TW; x++) {
+          size_t idx = (size_t)y * TW + x;
+          assert (Inc[idx] == Ref[idx]);
+          int inside = ((int32_t)x >= Dirty.X && (int32_t)x < Dirty.X + Dirty.W &&
+                        (int32_t)y >= Dirty.Y && (int32_t)y < Dirty.Y + Dirty.H);
+          if (!inside) {
+            assert (Inc[idx] == Pre[idx]);
+          }
+        }
+      }
+    }
+    free (Inc);
+    free (Ref);
+    free (Pre);
+    printf ("[PASS] SharkyMenuUpdateHairline() pixel-exact & zero out-of-rect writes\n");
+  }
   return 0;
 }

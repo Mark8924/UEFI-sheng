@@ -333,11 +333,12 @@ ShengClearScreenToBlack (IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop)
   }
 }
 
-/* Flush either direct GOP framebuffer region or PixelBltOnly backing buffer to display. */
+/* Flush either shadow-buffered/direct GOP framebuffer region or PixelBltOnly backing buffer to display. */
 STATIC VOID
 ShengPresentMenu (
   IN EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
   IN CONST SHARKY_FB              *Fb,
+  IN UINT32                       *DirectPixels OPTIONAL,
   IN BOOLEAN                       UseBltOnly,
   IN CONST SHARKY_RECT            *DirtyRect OPTIONAL
   )
@@ -378,6 +379,17 @@ ShengPresentMenu (
                    (UINTN)Fb->Stride * sizeof (UINT32)
                    );
     }
+  } else if (DirectPixels != NULL && DirectPixels != Fb->Pixels) {
+    /* Double-buffered present: blit completed dirty rectangle from off-screen shadow RAM
+     * into live GOP scanout VRAM so the DSI panel never scans a mid-redraw frame. */
+    UINTN RowBytes = (UINTN)W * sizeof (UINT32);
+    for (INT32 Py = Y0; Py < Y0 + H; Py++) {
+      UINTN Off = (UINTN)Py * (UINTN)Fb->Stride + (UINTN)X0;
+      CopyMem (DirectPixels + Off, Fb->Pixels + Off, RowBytes);
+    }
+    UINT8 *StartAddr = (UINT8 *)(DirectPixels + (UINTN)Y0 * (UINTN)Fb->Stride);
+    UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
+    WriteBackDataCacheRange (StartAddr, FlushBytes);
   } else {
     UINT8 *StartAddr = (UINT8 *)(Fb->Pixels + (UINTN)Y0 * (UINTN)Fb->Stride);
     UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
@@ -1280,6 +1292,7 @@ ShengShowDynamicBootMenu (
   BOOLEAN UseGop = FALSE;
   BOOLEAN UseBltOnly = FALSE;
   UINT32 *BltBuf = NULL;
+  UINT32 *DirectPixels = NULL;
 
   if (Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL &&
       Gop->Mode->Info->HorizontalResolution > 0 && Gop->Mode->Info->VerticalResolution > 0) {
@@ -1314,7 +1327,10 @@ ShengShowDynamicBootMenu (
     }
 
     if (DirectOk) {
-      Fb.Pixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+      DirectPixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+      /* Prefer an off-screen RAM shadow buffer so redraws never tear/flicker on live scanout VRAM. */
+      BltBuf    = AllocatePool ((UINTN)Height * (UINTN)Stride * sizeof (UINT32));
+      Fb.Pixels = (BltBuf != NULL) ? BltBuf : DirectPixels;
       Fb.Width  = Width;
       Fb.Height = Height;
       Fb.Stride = Stride;
@@ -1343,7 +1359,7 @@ ShengShowDynamicBootMenu (
 
   if (UseGop) {
     SharkyMenuRenderDynamic (&Fb, ItemCount, LabelPtrs, Selected, Countdown ? 1000U : 0U, &Layout);
-    ShengPresentMenu (Gop, &Fb, UseBltOnly, NULL);
+    ShengPresentMenu (Gop, &Fb, DirectPixels, UseBltOnly, NULL);
   } else if (gST != NULL && gST->ConOut != NULL) {
     gST->ConOut->ClearScreen (gST->ConOut);
     Print (L"\r\n  Sharky Boot Menu\r\n\r\n");
@@ -1373,7 +1389,7 @@ ShengShowDynamicBootMenu (
       if (NeedRedraw) {
         if (UseGop) {
           SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U);
-          ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
+          ShengPresentMenu (Gop, &Fb, DirectPixels, UseBltOnly, &Layout.CardsBounds);
         } else if (gST != NULL && gST->ConOut != NULL) {
           gST->ConOut->ClearScreen (gST->ConOut);
           Print (L"\r\n  Sharky Boot Menu\r\n\r\n");
@@ -1393,8 +1409,9 @@ ShengShowDynamicBootMenu (
       }
       if (UseGop && ((ElapsedSlices & 1U) == 0U)) {
         UINT32 ProgPermille = ((TotalSlices - ElapsedSlices) * 1000U) / TotalSlices;
-        SharkyMenuRenderCards (&Fb, &Layout, Selected, ProgPermille);
-        ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
+        SHARKY_RECT HairDirty;
+        SharkyMenuUpdateHairline (&Fb, &Layout, Selected, ProgPermille, &HairDirty);
+        ShengPresentMenu (Gop, &Fb, DirectPixels, UseBltOnly, &HairDirty);
       }
     }
   }
