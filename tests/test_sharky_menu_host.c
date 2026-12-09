@@ -481,7 +481,29 @@ TestSingleSlotDualbootAndMultiOs (void)
   assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgUefi, SharkyBootImgDualboot) == SharkySlotB);
   assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotB, SharkyBootImgDualboot, SharkyBootImgUefi) == SharkySlotA);
   assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgHyperOs) == SharkySlotNone);
+  assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgDualboot) == SharkySlotNone);
   assert (SharkyShouldAutoMigrateToDualbootSlot (SharkySlotA, SharkyBootImgUefi, SharkyBootImgHyperOs) == SharkySlotNone);
+
+  /* 2b. Triple-boot multi-slot visibility & target-slot decision matrix */
+  assert (SharkyShouldShowBothBootSlots (SharkyBootImgDualboot, SharkyBootImgDualboot, 0u, 0u) == 1u);
+  assert (SharkyShouldShowBothBootSlots (SharkyBootImgDualboot, SharkyBootImgHyperOs, 0u, 0u) == 0u);
+  assert (SharkyShouldShowBothBootSlots (SharkyBootImgDualboot, SharkyBootImgHyperOs, 0u, 1u) == 1u);
+  assert (SharkyShouldShowBothBootSlots (SharkyBootImgHyperOs, SharkyBootImgDualboot, 1u, 0u) == 1u);
+  assert (SharkyShouldShowBothBootSlots (SharkyBootImgDualboot, SharkyBootImgUefi, 1u, 1u) == 0u);
+  assert (SharkyShouldShowBothBootSlots (SharkyBootImgDualboot, SharkyBootImgUnknown, 1u, 1u) == 0u);
+
+  uint32_t Sdam2 = 99u;
+  /* Both slots Dualboot: same-slot warm (zero GPT writes), cross-slot switch + SDAM2 one-shot! */
+  assert (SharkyDecideTargetSlotBoot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgDualboot, SharkySlotA, &Sdam2) == SharkySwitchWarmDualboot && Sdam2 == 1u);
+  assert (SharkyDecideTargetSlotBoot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgDualboot, SharkySlotB, &Sdam2) == SharkySwitchToSlotB && Sdam2 == 1u);
+  assert (SharkyDecideTargetSlotBoot (SharkySlotB, SharkyBootImgDualboot, SharkyBootImgDualboot, SharkySlotB, &Sdam2) == SharkySwitchWarmDualboot && Sdam2 == 1u);
+  assert (SharkyDecideTargetSlotBoot (SharkySlotB, SharkyBootImgDualboot, SharkyBootImgDualboot, SharkySlotA, &Sdam2) == SharkySwitchToSlotA && Sdam2 == 1u);
+  /* Mixed Dualboot (A) + plain Linux/HyperOS (B): switch to B without setting SDAM2 */
+  assert (SharkyDecideTargetSlotBoot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgHyperOs, SharkySlotB, &Sdam2) == SharkySwitchToSlotB && Sdam2 == 0u);
+  /* Legacy SharkySlotNone fallback matches SharkyDecideHyperOsSlotSwitch 1:1 */
+  assert (SharkyDecideTargetSlotBoot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgHyperOs, SharkySlotNone, &Sdam2) == SharkySwitchWarmDualboot && Sdam2 == 1u);
+  assert (SharkyDecideTargetSlotBoot (SharkySlotA, SharkyBootImgUefi, SharkyBootImgHyperOs, SharkySlotNone, &Sdam2) == SharkySwitchToSlotB && Sdam2 == 0u);
+  assert (SharkyDecideTargetSlotBoot (SharkySlotB, SharkyBootImgUefi, SharkyBootImgHyperOs, SharkySlotB, &Sdam2) == SharkySwitchAlreadyHyperOs && Sdam2 == 0u);
 
   /* 3. Active slot tries_remaining refresh guard covers BOTH Dualboot and legacy UEFI */
   assert (SharkyShouldRefreshActiveUefiSlot (SharkySlotA, 0x001F000000000000ULL, SharkyBootImgDualboot) == 1u);
@@ -543,12 +565,16 @@ TestSingleSlotDualbootAndMultiOs (void)
     "default = Arch\n"
     "windows_label = Windows 11 Pro\n"
     "android_label = HyperOS 3\n"
+    "slot_a_label = PixelOS 17\n"
+    "slot_b_label = Debian\n"
     "entry = Fedora Workstation | /EFI/fedora/grubaa64.efi\n";
   SharkyParseBootCfg (SampleCfg, strlen (SampleCfg), &Cfg);
   assert (Cfg.HasTimeout == 1u && Cfg.TimeoutSec == 8u);
   assert (strcmp (Cfg.DefaultMatch, "Arch") == 0);
   assert (strcmp (Cfg.WindowsLabel, "Windows 11 Pro") == 0);
   assert (strcmp (Cfg.AndroidLabel, "HyperOS 3") == 0);
+  assert (strcmp (Cfg.SlotALabel, "PixelOS 17") == 0);
+  assert (strcmp (Cfg.SlotBLabel, "Debian") == 0);
   assert (Cfg.CustomCount == 1u);
   assert (strcmp (Cfg.Custom[0].Label, "Fedora Workstation") == 0);
   assert (strcmp (Cfg.Custom[0].EfiPath, "\\EFI\\fedora\\grubaa64.efi") == 0);

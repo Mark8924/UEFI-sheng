@@ -595,15 +595,25 @@ ShengAutoMigrateLegacyToDualbootSlot (VOID)
   FreePool (Handles);
 }
 
-/* Probe UFS LUN 4 boot_a / boot_b to determine HyperOS/Android availability and header os_version. */
+/* Probe UFS LUN 4 boot_a / boot_b to determine active slot, image kinds, and header os_version. */
 STATIC VOID
-ShengProbeAndroidSlot (
+ShengProbeBootSlots (
+  OUT SHARKY_SLOT            *OutActiveSlot,
+  OUT SHARKY_BOOTIMG_KIND    *OutKindA,
+  OUT SHARKY_BOOTIMG_KIND    *OutKindB,
+  OUT UINT32                 *OutOsVerA,
+  OUT UINT32                 *OutOsVerB,
   OUT SHARKY_SWITCH_DECISION *OutDecision,
   OUT UINT32                 *OutOsVersion
   )
 {
-  if (OutDecision != NULL)  { *OutDecision  = SharkySwitchNoAction; }
-  if (OutOsVersion != NULL) { *OutOsVersion = 0U; }
+  if (OutActiveSlot != NULL) { *OutActiveSlot = SharkySlotNone; }
+  if (OutKindA != NULL)      { *OutKindA      = SharkyBootImgUnknown; }
+  if (OutKindB != NULL)      { *OutKindB      = SharkyBootImgUnknown; }
+  if (OutOsVerA != NULL)     { *OutOsVerA     = 0U; }
+  if (OutOsVerB != NULL)     { *OutOsVerB     = 0U; }
+  if (OutDecision != NULL)   { *OutDecision   = SharkySwitchNoAction; }
+  if (OutOsVersion != NULL)  { *OutOsVersion  = 0U; }
 
   UINTN       HandleCount = 0;
   EFI_HANDLE  *Handles = NULL;
@@ -667,7 +677,12 @@ ShengProbeAndroidSlot (
       }
 
       SHARKY_SWITCH_DECISION Dec = SharkyDecideHyperOsSlotSwitch (ActiveSlot, KindA, KindB);
-      if (OutDecision != NULL) { *OutDecision = Dec; }
+      if (OutActiveSlot != NULL) { *OutActiveSlot = ActiveSlot; }
+      if (OutKindA != NULL)      { *OutKindA      = KindA; }
+      if (OutKindB != NULL)      { *OutKindB      = KindB; }
+      if (OutOsVerA != NULL)     { *OutOsVerA     = OsVerA; }
+      if (OutOsVerB != NULL)     { *OutOsVerB     = OsVerB; }
+      if (OutDecision != NULL)   { *OutDecision   = Dec; }
       if (OutOsVersion != NULL) {
         if (Dec == SharkySwitchToSlotA || (ActiveSlot == SharkySlotA && (Dec == SharkySwitchWarmDualboot || Dec == SharkySwitchAlreadyHyperOs))) {
           *OutOsVersion = OsVerA;
@@ -686,11 +701,13 @@ ShengProbeAndroidSlot (
   FreePool (Handles);
 }
 
-/* Reliable HyperOS boot:
- *   - Single-slot BootShim.Dualboot -> dual Bank-0 cookies + SDI disable + Gunyah VIRT_WDT warm reset
- *   - Legacy dual-slot fallback -> 1:1 Qualcomm ABL GPT TypeGUID/Attr swap + UFS bBootLunEn + cold reset */
+/* Reliable slot-based OS boot (HyperOS / Android / Linux on Slot A or Slot B):
+ *   - Same-slot BootShim.Dualboot -> PMK8550 SDAM2 "SHKY" + cold reset (ZERO GPT/UFS writes!)
+ *   - Cross-slot BootShim.Dualboot -> 1:1 Qualcomm ABL GPT TypeGUID/Attr swap + UFS bBootLunEn
+ *     + PMK8550 SDAM2 "SHKY" + cold reset (enters target OS directly in ONE reboot!)
+ *   - Plain stock/unpatched slot -> 1:1 Qualcomm ABL slot switch + cold reset */
 STATIC VOID
-ShengBootHyperOs (VOID)
+ShengBootSlot (IN SHARKY_SLOT TargetSlot)
 {
   UINTN       HandleCount = 0;
   EFI_HANDLE  *Handles = NULL;
@@ -700,12 +717,12 @@ ShengBootHyperOs (VOID)
       Handles != NULL && HandleCount > 0) {
     UINTN  EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
     UINT8 *PrimHdr    = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
-    UINT8 *BakHdr     = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
     UINT8 *BootHdrBuf = AllocateZeroPool (2U * SHARKY_GPT_SECTOR_SIZE);
     UINT8 *Entries    = AllocateZeroPool (EntriesBufSz);
 
-    if (PrimHdr != NULL && BakHdr != NULL && BootHdrBuf != NULL && Entries != NULL) {
+    if (PrimHdr != NULL && BootHdrBuf != NULL && Entries != NULL) {
       SHARKY_SWITCH_DECISION Decision = SharkySwitchNoAction;
+      UINT32 SetSdam2Magic = 0U;
 
       for (UINTN I = 0; I < HandleCount; I++) {
         EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
@@ -751,78 +768,25 @@ ShengBootHyperOs (VOID)
           KindB = SharkyClassifyBootImage (BootHdrBuf, BootHdrBuf + SHARKY_GPT_SECTOR_SIZE);
         }
 
-        Decision = SharkyDecideHyperOsSlotSwitch (ActiveSlot, KindA, KindB);
-        DEBUG ((DEBUG_ERROR, "[HYPEROS] LUN[%u] active=%a boot_a=%u boot_b=%u decision=%u\n",
-                (UINT32)I, (ActiveSlot == SharkySlotA) ? "a" : "b", (UINT32)KindA, (UINT32)KindB, (UINT32)Decision));
+        Decision = SharkyDecideTargetSlotBoot (ActiveSlot, KindA, KindB, TargetSlot, &SetSdam2Magic);
+        DEBUG ((DEBUG_ERROR, "[SLOT] LUN[%u] active=%a target=%a boot_a=%u boot_b=%u decision=%u sdam2=%u\n",
+                (UINT32)I,
+                (ActiveSlot == SharkySlotA) ? "a" : ((ActiveSlot == SharkySlotB) ? "b" : "?"),
+                (TargetSlot == SharkySlotA) ? "a" : ((TargetSlot == SharkySlotB) ? "b" : "auto"),
+                (UINT32)KindA, (UINT32)KindB, (UINT32)Decision, SetSdam2Magic));
         break;
       }
 
-      if (Decision == SharkySwitchWarmDualboot) {
+      if (SetSdam2Magic != 0U) {
         UseWarmDualboot = TRUE;
-      } else if (Decision == SharkySwitchToSlotA || Decision == SharkySwitchToSlotB) {
-        SHARKY_SLOT TargetSlot = (Decision == SharkySwitchToSlotA) ? SharkySlotA : SharkySlotB;
-        for (UINTN I = 0; I < HandleCount; I++) {
-          EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
-          if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
-              BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
-              BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
-              BlkIo->Media->LastBlock < 32ULL) {
-            continue;
-          }
-          if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
-            continue;
-          }
-          UINT32 Hsz = 0, Npe = 0;
-          UINT64 AltLba = 0, Pelba = 0;
-          if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
-            continue;
-          }
-          UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
-          UINTN  EntryBytes  = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
-          if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock || EntryBytes > EntriesBufSz) {
-            continue;
-          }
-          if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
-            continue;
-          }
-          if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
-            continue;
-          }
-
-          BOOLEAN BakValid = FALSE;
-          UINT64  BakPelba = 0ULL;
-          if (AltLba > Pelba + EntryBlocks && AltLba <= BlkIo->Media->LastBlock &&
-              !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr))) {
-            if (SharkyValidateGptBackup (BakHdr, AltLba, Pelba, EntryBlocks, Npe, &BakPelba)) {
-              BakValid = TRUE;
-            }
-          }
-
-          UINT32 Modified = SharkySwitchGptLunSlotInPlace (
-                              PrimHdr,
-                              Entries,
-                              Npe,
-                              BakValid ? BakHdr : NULL,
-                              TargetSlot
-                              );
-          if (Modified == 0U) {
-            continue;
-          }
-
-          (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
-          (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
-          if (BakValid) {
-            (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
-            (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
-          }
-          BlkIo->FlushBlocks (BlkIo);
-        }
-        (VOID)ShengSetUfsBootLun (TargetSlot);
+      }
+      if (Decision == SharkySwitchToSlotA || Decision == SharkySwitchToSlotB) {
+        SHARKY_SLOT SwitchTarget = (Decision == SharkySwitchToSlotA) ? SharkySlotA : SharkySlotB;
+        ShengSwitchActiveSlotAllLuns (Handles, HandleCount, SwitchTarget);
       }
     }
 
     if (PrimHdr != NULL)    { FreePool (PrimHdr); }
-    if (BakHdr != NULL)     { FreePool (BakHdr); }
     if (BootHdrBuf != NULL) { FreePool (BootHdrBuf); }
     if (Entries != NULL)    { FreePool (Entries); }
     FreePool (Handles);
@@ -1007,6 +971,7 @@ typedef enum {
 
 typedef struct {
   SHARKY_ENTRY_ACTION Action;
+  SHARKY_SLOT         TargetSlot;
   CHAR8               Label[SHARKY_MENU_LABEL_MAX];
   EFI_HANDLE          FsHandle;
   UINT32              FsIndex;
@@ -1496,12 +1461,15 @@ ShengTryBootFromAllFs (VOID)
 
   SHARKY_MENU_ITEM Items[SHARKY_MENU_MAX_ITEMS];
   UINT32 ItemCount = 0U;
-  /* Reserve 2 slots at the end for HyperOS/Android + Fastboot if present */
+  SHARKY_SLOT            SlotActive = SharkySlotNone;
+  SHARKY_BOOTIMG_KIND    SlotKindA  = SharkyBootImgUnknown;
+  SHARKY_BOOTIMG_KIND    SlotKindB  = SharkyBootImgUnknown;
+  UINT32                 SlotOsVerA = 0U;
+  UINT32                 SlotOsVerB = 0U;
   SHARKY_SWITCH_DECISION AndroidDec = SharkySwitchNoAction;
-  UINT32 AndroidOsVer = 0U;
-  ShengProbeAndroidSlot (&AndroidDec, &AndroidOsVer);
-  BOOLEAN HasAndroid = (AndroidDec != SharkySwitchNoAction);
-  UINT32  MaxEfiItems = SHARKY_MENU_MAX_ITEMS - (HasAndroid ? 2U : 1U);
+  UINT32                 AndroidOsVer = 0U;
+  ShengProbeBootSlots (&SlotActive, &SlotKindA, &SlotKindB, &SlotOsVerA, &SlotOsVerB, &AndroidDec, &AndroidOsVer);
+  (VOID)SlotActive;
 
   BOOLEAN HasWin11 = FALSE;
   BOOLEAN HasWinPe = FALSE;
@@ -1512,8 +1480,38 @@ ShengTryBootFromAllFs (VOID)
   BlsSystemdTitle[0] = '\0';
 
   Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles);
+
+  /* Pass A0: Read optional \sharky-boot.cfg first so slot_a_label/slot_b_label affect slot reservation */
   if (!EFI_ERROR (Status) && Handles != NULL && HandleCount > 0) {
-    /* Pass A: Read optional \sharky-boot.cfg + \loader\entries\*.conf across volumes */
+    UINT8 *CfgBuf = AllocatePool (4096);
+    if (CfgBuf != NULL) {
+      for (UINTN I = 0; I < HandleCount; I++) {
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+        EFI_FILE_PROTOCOL *Root = NULL;
+        if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) { continue; }
+        if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
+        UINTN CfgSz = ShengReadSmallFile (Root, L"\\sharky-boot.cfg", CfgBuf, 4096);
+        if (CfgSz > 0) {
+          SharkyParseBootCfg ((CONST CHAR8 *)CfgBuf, CfgSz, &Cfg);
+        }
+        Root->Close (Root);
+      }
+      FreePool (CfgBuf);
+    }
+  }
+
+  BOOLEAN ShowBothSlots = (SharkyShouldShowBothBootSlots (
+                             SlotKindA,
+                             SlotKindB,
+                             (Cfg.SlotALabel[0] != '\0') ? 1U : 0U,
+                             (Cfg.SlotBLabel[0] != '\0') ? 1U : 0U
+                             ) != 0U);
+  BOOLEAN HasAndroid = ShowBothSlots || (AndroidDec != SharkySwitchNoAction);
+  UINT32  ReservedSlots = ShowBothSlots ? 3U : (HasAndroid ? 2U : 1U);
+  UINT32  MaxEfiItems = (SHARKY_MENU_MAX_ITEMS > ReservedSlots) ? (SHARKY_MENU_MAX_ITEMS - ReservedSlots) : 0U;
+
+  if (!EFI_ERROR (Status) && Handles != NULL && HandleCount > 0) {
+    /* Pass A: Read \loader\entries\*.conf across volumes */
     UINT8 *Scratch = AllocatePool (65536);
     if (Scratch != NULL) {
       for (UINTN I = 0; I < HandleCount; I++) {
@@ -1521,11 +1519,6 @@ ShengTryBootFromAllFs (VOID)
         EFI_FILE_PROTOCOL *Root = NULL;
         if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) { continue; }
         if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
-
-        UINTN CfgSz = ShengReadSmallFile (Root, L"\\sharky-boot.cfg", Scratch, 4096);
-        if (CfgSz > 0) {
-          SharkyParseBootCfg ((CONST CHAR8 *)Scratch, CfgSz, &Cfg);
-        }
 
         /* Scan Boot Loader Specification \loader\entries\*.conf */
         EFI_FILE_PROTOCOL *EntDir = NULL;
@@ -1697,11 +1690,35 @@ ShengTryBootFromAllFs (VOID)
     }
   }
 
-  /* Add dynamically-detected Android/HyperOS slot entry */
-  if (HasAndroid && ItemCount < SHARKY_MENU_MAX_ITEMS) {
+  /* Add dynamically-detected Android/Linux boot-slot entries (dual-slot triple-boot or single-slot) */
+  if (ShowBothSlots) {
+    if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
+      SHARKY_MENU_ITEM *ItA = &Items[ItemCount++];
+      ZeroMem (ItA, sizeof (*ItA));
+      ItA->Action     = SharkyActionHyperOs;
+      ItA->TargetSlot = SharkySlotA;
+      if (Cfg.SlotALabel[0] != '\0') {
+        SharkyCopyLabel (ItA->Label, sizeof (ItA->Label), Cfg.SlotALabel);
+      } else if (!SharkyFormatAndroidOsVersion (SlotOsVerA, ItA->Label, sizeof (ItA->Label))) {
+        SharkyCopyLabel (ItA->Label, sizeof (ItA->Label), "Slot A");
+      }
+    }
+    if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
+      SHARKY_MENU_ITEM *ItB = &Items[ItemCount++];
+      ZeroMem (ItB, sizeof (*ItB));
+      ItB->Action     = SharkyActionHyperOs;
+      ItB->TargetSlot = SharkySlotB;
+      if (Cfg.SlotBLabel[0] != '\0') {
+        SharkyCopyLabel (ItB->Label, sizeof (ItB->Label), Cfg.SlotBLabel);
+      } else if (!SharkyFormatAndroidOsVersion (SlotOsVerB, ItB->Label, sizeof (ItB->Label))) {
+        SharkyCopyLabel (ItB->Label, sizeof (ItB->Label), "Slot B");
+      }
+    }
+  } else if (HasAndroid && ItemCount < SHARKY_MENU_MAX_ITEMS) {
     SHARKY_MENU_ITEM *It = &Items[ItemCount++];
     ZeroMem (It, sizeof (*It));
-    It->Action = SharkyActionHyperOs;
+    It->Action     = SharkyActionHyperOs;
+    It->TargetSlot = SharkySlotNone;
     if (Cfg.AndroidLabel[0] != '\0') {
       SharkyCopyLabel (It->Label, sizeof (It->Label), Cfg.AndroidLabel);
     } else if (!SharkyFormatAndroidOsVersion (AndroidOsVer, It->Label, sizeof (It->Label))) {
@@ -1734,8 +1751,9 @@ ShengTryBootFromAllFs (VOID)
   SHARKY_MENU_ITEM *Chosen = &Items[ChosenIdx];
 
   if (Chosen->Action == SharkyActionHyperOs) {
+    SHARKY_SLOT ChosenSlot = Chosen->TargetSlot;
     if (Handles != NULL) { FreePool (Handles); }
-    ShengBootHyperOs ();
+    ShengBootSlot (ChosenSlot);
     return;
   }
   if (Chosen->Action == SharkyActionFastboot) {

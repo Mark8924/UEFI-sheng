@@ -518,6 +518,79 @@ SharkyDecideHyperOsSlotSwitch (
   return SharkySwitchNoAction;
 }
 
+/* Return 1 if a boot partition holds an OS kernel that can be booted (either
+ * Single-Slot Dualboot wrapping a native kernel, or a plain Android/Linux boot.img). */
+static inline sharky_u32
+SharkySlotIsBootableOs (SHARKY_BOOTIMG_KIND Kind)
+{
+  return (Kind == SharkyBootImgDualboot || Kind == SharkyBootImgHyperOs) ? 1u : 0u;
+}
+
+/* Decide whether Sharky Boot Menu should expose BOTH Slot A and Slot B as distinct
+ * native OS entries (e.g. Windows 11 + PixelOS on Slot A + Debian on Slot B):
+ *   - Always enabled automatically when BOTH boot_a and boot_b are Single-Slot Dualboot.
+ *   - Also enabled when both slots hold bootable OSes and the user explicitly configured
+ *     slot_a_label or slot_b_label in \sharky-boot.cfg.
+ *   - Disabled for single-slot dualboot users whose inactive slot only holds a stale OTA
+ *     backup without slot labels (preserves upstream 1-entry Android menu 100%). */
+static inline sharky_u32
+SharkyShouldShowBothBootSlots (
+  SHARKY_BOOTIMG_KIND BootAKind,
+  SHARKY_BOOTIMG_KIND BootBKind,
+  sharky_u32          HasSlotALabel,
+  sharky_u32          HasSlotBLabel
+  )
+{
+  if (!SharkySlotIsBootableOs (BootAKind) || !SharkySlotIsBootableOs (BootBKind)) {
+    return 0u;
+  }
+  if (BootAKind == SharkyBootImgDualboot && BootBKind == SharkyBootImgDualboot) {
+    return 1u;
+  }
+  return (HasSlotALabel || HasSlotBLabel) ? 1u : 0u;
+}
+
+/* Decide how to boot a specific target slot (or SharkySlotNone for legacy single-slot mode):
+ *   - Sets *OutSetSdam2Magic = 1 whenever the target slot holds BootShim.Dualboot so the
+ *     BootShim on the target slot consumes PMK8550 SDAM2 "SHKY" and enters the target OS
+ *     kernel directly in a SINGLE cold reset (even across an A <-> B slot switch!).
+ *   - Sets *OutSetSdam2Magic = 0 when the target slot holds a plain unpatched boot.img. */
+static inline SHARKY_SWITCH_DECISION
+SharkyDecideTargetSlotBoot (
+  SHARKY_SLOT         ActiveSlot,
+  SHARKY_BOOTIMG_KIND BootAKind,
+  SHARKY_BOOTIMG_KIND BootBKind,
+  SHARKY_SLOT         TargetSlot,
+  sharky_u32         *OutSetSdam2Magic
+  )
+{
+  if (OutSetSdam2Magic != NULL) {
+    *OutSetSdam2Magic = 0u;
+  }
+  if (TargetSlot == SharkySlotNone) {
+    SHARKY_SWITCH_DECISION Dec = SharkyDecideHyperOsSlotSwitch (ActiveSlot, BootAKind, BootBKind);
+    if (Dec == SharkySwitchWarmDualboot && OutSetSdam2Magic != NULL) {
+      *OutSetSdam2Magic = 1u;
+    }
+    return Dec;
+  }
+  if (TargetSlot != SharkySlotA && TargetSlot != SharkySlotB) {
+    return SharkySwitchNoAction;
+  }
+  SHARKY_BOOTIMG_KIND TargetKind = (TargetSlot == SharkySlotA) ? BootAKind : BootBKind;
+  if (!SharkySlotIsBootableOs (TargetKind)) {
+    return SharkySwitchNoAction;
+  }
+  sharky_u32 NeedSdam2 = (TargetKind == SharkyBootImgDualboot) ? 1u : 0u;
+  if (OutSetSdam2Magic != NULL) {
+    *OutSetSdam2Magic = NeedSdam2;
+  }
+  if (TargetSlot == ActiveSlot) {
+    return NeedSdam2 ? SharkySwitchWarmDualboot : SharkySwitchAlreadyHyperOs;
+  }
+  return (TargetSlot == SharkySlotA) ? SharkySwitchToSlotA : SharkySwitchToSlotB;
+}
+
 static inline sharky_u32
 SharkyGptEntriesAreAbPair (const sharky_u8 *EntryA, const sharky_u8 *EntryB)
 {
