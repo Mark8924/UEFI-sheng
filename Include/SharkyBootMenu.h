@@ -901,6 +901,121 @@ SharkyDrawCard (
   SharkyDrawAsciiString (Fb, L->Labels[Index], TextX, CenterY, MaxTextW, L->ScaleNum, L->ScaleDen, TxHex);
 }
 
+/* Redraw ONLY the 3px bottom countdown hairline band inside the selected card.
+ * Never touches card text, borders, pills, or unselected cards — eliminates
+ * 10Hz countdown flicker completely. Outputs the exact modified dirty rect. */
+static inline void
+SharkyMenuUpdateHairline (
+  const SHARKY_FB          *Fb,
+  const SHARKY_MENU_LAYOUT *L,
+  sharky_u32                Selected,
+  sharky_u32                ProgressPermille,
+  SHARKY_RECT              *OutDirtyRect
+  )
+{
+  if (OutDirtyRect != NULL) {
+    OutDirtyRect->X = 0; OutDirtyRect->Y = 0; OutDirtyRect->W = 0; OutDirtyRect->H = 0;
+  }
+  if (Fb == NULL || Fb->Pixels == NULL || L == NULL) {
+    return;
+  }
+  sharky_u32 Count = L->ItemCount;
+  if (Count == 0u || Count > SHARKY_MENU_MAX_ITEMS) {
+    Count = SHARKY_MENU_ITEM_COUNT;
+  }
+  if (Selected >= Count) {
+    Selected = 0u;
+  }
+
+  const SHARKY_RECT *R = &L->CardRect[Selected];
+  if (ProgressPermille > 1000u) { ProgressPermille = 1000u; }
+
+  sharky_i32 HairInsetX = L->PillInsetX;
+  sharky_i32 HairMaxW   = R->W - 2 * HairInsetX;
+  if (HairMaxW <= 0) {
+    return;
+  }
+  sharky_i32 HairW = (sharky_i32)(((sharky_i64)HairMaxW * (sharky_i64)ProgressPermille + 500) / 1000);
+  sharky_u32 ShowHair = (ProgressPermille > 0u && HairW >= L->HairlineHeight) ? 1u : 0u;
+  sharky_i32 HairGapBot = SharkyScaleI32 (8, L->ScaleNum, L->ScaleDen);
+  if (HairGapBot < 4) { HairGapBot = 4; }
+  sharky_i32 HairY1 = R->Y + R->H - HairGapBot;
+  sharky_i32 HairY0 = HairY1 - L->HairlineHeight;
+  sharky_i32 HairX0 = R->X + HairInsetX;
+  sharky_i32 HairX1 = HairX0 + HairW;
+
+  sharky_i32 DirtyX0 = HairX0 - 2;
+  sharky_i32 DirtyX1 = HairX0 + HairMaxW + 2;
+  sharky_i32 DirtyY0 = HairY0 - 2;
+  sharky_i32 DirtyY1 = HairY1 + 2;
+  if (DirtyX0 < 0) { DirtyX0 = 0; }
+  if (DirtyY0 < 0) { DirtyY0 = 0; }
+  if (DirtyX1 > (sharky_i32)Fb->Width)  { DirtyX1 = (sharky_i32)Fb->Width; }
+  if (DirtyY1 > (sharky_i32)Fb->Height) { DirtyY1 = (sharky_i32)Fb->Height; }
+  if (DirtyX0 >= DirtyX1 || DirtyY0 >= DirtyY1) {
+    return;
+  }
+
+  sharky_u32 CanvasPx = SharkyPackHex (Fb->Format, SHARKY_COL_CANVAS);
+  sharky_i64 Cx256  = ((sharky_i64)R->X * 2 + (sharky_i64)R->W) << 7;
+  sharky_i64 Cy256  = ((sharky_i64)R->Y * 2 + (sharky_i64)R->H) << 7;
+  sharky_i64 Hx256  = (sharky_i64)R->W << 7;
+  sharky_i64 Hy256  = (sharky_i64)R->H << 7;
+  sharky_i64 Rad256 = L->CardRadius256;
+  sharky_i64 Bw256  = L->BorderWidth256;
+
+  sharky_i64 PillCx256  = (((sharky_i64)(R->X + L->PillInsetX) * 2) + (sharky_i64)L->PillWidth) << 7;
+  sharky_i64 PillCy256  = Cy256;
+  sharky_i64 PillHx256  = (sharky_i64)L->PillWidth << 7;
+  sharky_i64 PillHy256  = (sharky_i64)L->PillHeight << 7;
+  sharky_i64 PillRad256 = PillHx256;
+
+  sharky_i64 HairCx256  = ((sharky_i64)HairX0 * 2 + (sharky_i64)HairW) << 7;
+  sharky_i64 HairCy256  = ((sharky_i64)HairY0 * 2 + (sharky_i64)L->HairlineHeight) << 7;
+  sharky_i64 HairHx256  = (sharky_i64)HairW << 7;
+  sharky_i64 HairHy256  = (sharky_i64)L->HairlineHeight << 7;
+  sharky_i64 HairRad256 = HairHy256;
+
+  for (sharky_i32 Py = DirtyY0; Py < DirtyY1; Py++) {
+    sharky_u32 *Row = Fb->Pixels + (sharky_usize)Py * (sharky_usize)Fb->Stride;
+    for (sharky_i32 Px = DirtyX0; Px < DirtyX1; Px++) {
+      sharky_i64 D = SharkyRoundedRectSdf256 (Px, Py, Cx256, Cy256, Hx256, Hy256, Rad256);
+      sharky_i32 OuterCov = SharkyClampCov255 (D);
+      if (OuterCov == 0) {
+        Row[Px] = CanvasPx;
+        continue;
+      }
+      sharky_u32 Col = SharkyBlendRgb (Fb->Format, CanvasPx, SHARKY_COL_CARD_SEL_BD, (sharky_u32)OuterCov);
+      sharky_i32 InnerCov = SharkyClampCov255 (D + Bw256);
+      if (InnerCov > 0) {
+        Col = SharkyBlendRgb (Fb->Format, Col, SHARKY_COL_CARD_SEL_BG, (sharky_u32)InnerCov);
+        if (ShowHair && Px >= (HairX0 - 2) && Px < (HairX1 + 2)) {
+          sharky_i64 Hd = SharkyRoundedRectSdf256 (Px, Py, HairCx256, HairCy256, HairHx256, HairHy256, HairRad256);
+          sharky_i32 HairCov = SharkyClampCov255 (Hd);
+          if (HairCov > 0) {
+            sharky_u32 EffCov = ((sharky_u32)HairCov * (sharky_u32)InnerCov + 127u) / 255u;
+            Col = SharkyBlendRgb (Fb->Format, Col, SHARKY_COL_ACCENT, EffCov);
+          }
+        }
+        sharky_i64 Pd = SharkyRoundedRectSdf256 (Px, Py, PillCx256, PillCy256, PillHx256, PillHy256, PillRad256);
+        sharky_i32 PillCov = SharkyClampCov255 (Pd);
+        if (PillCov > 0) {
+          sharky_u32 EffCov = ((sharky_u32)PillCov * (sharky_u32)InnerCov + 127u) / 255u;
+          Col = SharkyBlendRgb (Fb->Format, Col, SHARKY_COL_ACCENT, EffCov);
+        }
+      }
+      Row[Px] = Col;
+    }
+  }
+
+  if (OutDirtyRect != NULL) {
+    OutDirtyRect->X = DirtyX0;
+    OutDirtyRect->Y = DirtyY0;
+    OutDirtyRect->W = DirtyX1 - DirtyX0;
+    OutDirtyRect->H = DirtyY1 - DirtyY0;
+  }
+}
+
 /* Clear the ENTIRE framebuffer (including any scanline stride padding) to pure solid black (0x00000000). */
 static inline void
 SharkyMenuClearFramebuffer (const SHARKY_FB *Fb)
