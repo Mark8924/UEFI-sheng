@@ -39,7 +39,7 @@ jobs:
         run: |
           git init uefi-src
           git -C uefi-src remote add origin https://github.com/UniXNU/uefi-sheng.git
-          git -C uefi-src fetch --depth 1 origin e0dcc114
+          git -C uefi-src fetch --depth 1 origin e0dcc1144a02979a356271fa620bddb945475460
           git -C uefi-src checkout --detach FETCH_HEAD
           git -C uefi-src submodule update --init --recursive --depth 1
 
