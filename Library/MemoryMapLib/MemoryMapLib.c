@@ -1,12 +1,28 @@
 // SPDX-License-Identifier: BSD-3-Clause
+// Universal dynamic memory map for Xiaomi Pad 6S Pro (sheng, SM8550):
+//   Tier 1: Hardened ABL FDT (/memory multi-node + sort/coalesce + /reserved-memory + /memreserve/)
+//   Tier 2: Hardened Qualcomm SMEM v12 Item 402 (RAM_PTABLE @ 0x81D00000)
+//   Tier 3: Conservative 8 GiB static fallback (safe across 8/12/16/24 GiB SKUs)
+//
+// Single universal UEFI image automatically adapts across 8 GiB, 12 GiB, 16 GiB, and 24 GiB SKUs
+// without compile-time SHENG_12GB_MEMORY_MAP / SHENG_16GB_MEMORY_MAP variants.
 // Reservations: ianchb/sm8550-mainline 42f3b40c702abbc37c3a04c95af008cd283aeaf3.
-// UEFI allocations remain experimental QRD8550 layout candidates. See PORTING.md.
 #include <Library/MemoryMapLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/FdtLib.h>
 #include "ShengMemoryMap.h"
+#ifndef SHARKY_UEFI_TYPES
+#define SHARKY_UEFI_TYPES 1
+#endif
+#include "../../Include/ShengHwInfo.h"
 
+/* Immutable hardware/MMIO/firmware carveout template + Tier 3 safe static fallback.
+ * Note:
+ *  - [0xE7CB0000, 0xF3800000) stays conservatively reserved across all SKUs (proven safe on 8/12/16 GiB).
+ *  - [0x8B8700000, 0x8C0000000) is excluded across all SKUs (covers 8 GiB 0x8BB300000, 12 GiB 0x8B9D00000/0x8B8700000,
+ *    and 16 GiB 0x8B8700000 hardware holes with -0x1600000 linear shift per +4 GiB).
+ */
 STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   {"hyp-region@80000000", 0x80000000, 0x00A00000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   {"cpusys-vm-region@80a00000", 0x80A00000, 0x00400000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
@@ -55,30 +71,15 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
   {"UEFI RESV", 0xA7ED9000, 0x00127000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
   {"Kernel", 0xA8000000, 0x10000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
   {"DXE Heap", 0xBAB00000, 0x0D1C0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  // DRAM between the carveouts above and the Linux reserved-memory table (reservations.json), inside
-  // 0x80000000..0x100000000, which the SMEM RAM partition table lists as SDRAM. UEFI accepted these on hardware.
   {"DRAM gap 0xC7CC0000", 0xC7CC0000, 0x05040000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  {"DRAM gap 0xCCF80000", 0xCCF80000, 0x07D80000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-#ifdef SHENG_12GB_MEMORY_MAP
-  // Keep this range reserved in the boot-tested 12 GiB layout.
+  {"DRAM gap 0xCCF80000", 0xCCF80000, 0x03080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  {"ADSP DMA 0xD0000000", 0xD0000000, 0x00010000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+  {"DRAM gap 0xD0010000", 0xD0010000, 0x04CF0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"DRAM gap 0xE7CB0000", 0xE7CB0000, 0x0BB50000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
-#else
-  {"DRAM gap 0xE7CB0000", 0xE7CB0000, 0x0BB50000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-#endif
   {"HyperOS3 VM Reserved 0xF3800000", 0xF3800000, 0x0C000000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
-  // Second DRAM bank from the SMEM usable-RAM partition table read on the tablet (entries 5 and 6:
-  // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
-  // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
-#ifdef SHENG_12GB_MEMORY_MAP
-  // Stop the lower bank before the hole at 0x8B9D00000 and use the 12 GiB upper bank boundary.
-  {"DRAM bank 1 low", 0x880000000, 0x39D00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  {"DRAM bank 1 high", 0x8C0000000, 0x240000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-#else
-  {"DRAM bank 1 low", 0x880000000, 0x3B300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-  // Full five-GiB extent for static 8 GiB fallback (0x8C0000000..0xA00000000); dynamic FDT path
-  // extends automatically to full 12 GiB (0xB00000000), 16 GiB (0xC00000000), and 24 GiB (0xE00000000) SKUs.
+  /* Conservative 8 GiB static Tier 3 fallback only; dynamic FDT & SMEM paths expose full 8/12/16/24 GiB. */
+  {"DRAM bank 1 low", 0x880000000, 0x38700000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
   {"DRAM bank 1 high", 0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
-#endif
   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
   {"GCC", 0x00100000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
@@ -111,11 +112,18 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
 };
 
 #define SHENG_RANGE_LIMIT MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT
-#define SHENG_PAGE_MASK 0xfffULL
+#define SHENG_WORK_LIMIT  256U
+#define SHENG_PAGE_MASK   0xfffULL
+#define SHENG_FDT_LIMIT   (16U * 1024U * 1024U)
+
+/* Known 16 GiB live /proc/iomem 4 KiB reserved page (OS3.0.306.0.WNXCNXM). */
+#define SHENG_16G_RSVD_BASE 0xBFCBFF000ULL
+#define SHENG_16G_RSVD_END  0xBFCC00000ULL
 
 typedef struct { UINT64 Base; UINT64 End; } SHENG_RAM_RANGE;
 STATIC EFI_MEMORY_REGION_DESCRIPTOR mPrepared[SHENG_RANGE_LIMIT];
 STATIC UINTN mPreparedCount;
+STATIC SHENG_MEM_SUMMARY mMemSummary;
 
 STATIC BOOLEAN
 ShengEnabled (CONST VOID *Fdt, INT32 Node)
@@ -128,7 +136,7 @@ ShengEnabled (CONST VOID *Fdt, INT32 Node)
 }
 
 STATIC BOOLEAN
-ShengRanges (CONST VOID *Fdt, INT32 Node, SHENG_RAM_RANGE *Ranges, UINTN *Count)
+ShengRanges (CONST VOID *Fdt, INT32 Node, SHENG_RAM_RANGE *Ranges, UINTN *Count, UINTN Limit)
 {
   INT32 Length;
   CONST UINT8 *Reg = FdtGetProp (Fdt, Node, "reg", &Length);
@@ -138,7 +146,7 @@ ShengRanges (CONST VOID *Fdt, INT32 Node, SHENG_RAM_RANGE *Ranges, UINTN *Count)
     UINT64 Base = Fdt64ToCpu (ReadUnaligned64 (Reg + At));
     UINT64 Size = Fdt64ToCpu (ReadUnaligned64 (Reg + At + 8));
     if (Size == 0) { continue; }
-    if (Size > MAX_UINT64 - Base || *Count == SHENG_RANGE_LIMIT) { return FALSE; }
+    if (Size > MAX_UINT64 - Base || *Count == Limit) { return FALSE; }
     Ranges[(*Count)++] = (SHENG_RAM_RANGE){Base, Base + Size};
   }
   return TRUE;
@@ -153,22 +161,49 @@ ShengTwoCells (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *Name)
 }
 
 STATIC BOOLEAN
-ShengCut (SHENG_RAM_RANGE *Ranges, UINTN *Count, SHENG_RAM_RANGE Cut)
+ShengSortAndCoalesce (SHENG_RAM_RANGE *Ranges, UINTN *Count)
 {
-  SHENG_RAM_RANGE Out[SHENG_RANGE_LIMIT];
+  if (*Count == 0) { return FALSE; }
+  for (UINTN I = 1; I < *Count; I++) {
+    SHENG_RAM_RANGE Key = Ranges[I];
+    UINTN J = I;
+    while (J > 0 && Ranges[J - 1].Base > Key.Base) {
+      Ranges[J] = Ranges[J - 1];
+      J--;
+    }
+    Ranges[J] = Key;
+  }
+  UINTN Merged = 0;
+  for (UINTN I = 1; I < *Count; I++) {
+    if (Ranges[I].Base < Ranges[Merged].End) { return FALSE; }
+    if (Ranges[I].Base == Ranges[Merged].End) {
+      Ranges[Merged].End = Ranges[I].End;
+    } else {
+      Ranges[++Merged] = Ranges[I];
+    }
+  }
+  *Count = Merged + 1;
+  return TRUE;
+}
+
+STATIC BOOLEAN
+ShengCut (SHENG_RAM_RANGE *Ranges, UINTN *Count, SHENG_RAM_RANGE Cut, UINTN Limit)
+{
+  SHENG_RAM_RANGE Out[SHENG_WORK_LIMIT];
   UINTN Used = 0;
+  if (Limit > SHENG_WORK_LIMIT) { return FALSE; }
   for (UINTN I = 0; I < *Count; I++) {
     SHENG_RAM_RANGE R = Ranges[I];
     if (R.End <= Cut.Base || R.Base >= Cut.End) {
-      if (Used == SHENG_RANGE_LIMIT) { return FALSE; }
+      if (Used == Limit) { return FALSE; }
       Out[Used++] = R;
     } else {
       if (R.Base < Cut.Base) {
-        if (Used == SHENG_RANGE_LIMIT) { return FALSE; }
+        if (Used == Limit) { return FALSE; }
         Out[Used++] = (SHENG_RAM_RANGE){R.Base, Cut.Base};
       }
       if (R.End > Cut.End) {
-        if (Used == SHENG_RANGE_LIMIT) { return FALSE; }
+        if (Used == Limit) { return FALSE; }
         Out[Used++] = (SHENG_RAM_RANGE){Cut.End, R.End};
       }
     }
@@ -179,10 +214,33 @@ ShengCut (SHENG_RAM_RANGE *Ranges, UINTN *Count, SHENG_RAM_RANGE Cut)
 }
 
 STATIC BOOLEAN
+ShengCoalesceName (CONST CHAR8 *Name)
+{
+  return AsciiStrCmp (Name, "FDT RAM") == 0 ||
+    AsciiStrCmp (Name, "SMEM RAM") == 0 ||
+    AsciiStrCmp (Name, "ABL reserved") == 0 ||
+    AsciiStrCmp (Name, "ABL input") == 0;
+}
+
+STATIC BOOLEAN
 ShengAppend (EFI_MEMORY_REGION_DESCRIPTOR Descriptor, UINT64 Base, UINT64 End, UINTN *Count)
 {
   if (End <= Base) { return TRUE; }
   if ((Base | End) & SHENG_PAGE_MASK) { return FALSE; }
+  if (*Count > 0) {
+    EFI_MEMORY_REGION_DESCRIPTOR *Prev = &mPrepared[*Count - 1];
+    if (Prev->Address + Prev->Length == Base &&
+        Prev->HobOption == Descriptor.HobOption &&
+        Prev->ResourceType == Descriptor.ResourceType &&
+        Prev->ResourceAttribute == Descriptor.ResourceAttribute &&
+        Prev->MemoryType == Descriptor.MemoryType &&
+        Prev->ArmAttributes == Descriptor.ArmAttributes &&
+        ShengCoalesceName (Prev->Name) &&
+        ShengCoalesceName (Descriptor.Name)) {
+      Prev->Length += End - Base;
+      return TRUE;
+    }
+  }
   if (*Count >= SHENG_RANGE_LIMIT - 1) { return FALSE; }
   Descriptor.Address = Base;
   Descriptor.Length = End - Base;
@@ -216,6 +274,31 @@ ShengInitrd (CONST VOID *Fdt, SHENG_RAM_RANGE *Range)
   return Range->Base < Range->End && Range->End <= MAX_UINT64 - SHENG_PAGE_MASK;
 }
 
+STATIC UINT64
+ShengSumConvBytes (CONST EFI_MEMORY_REGION_DESCRIPTOR *Descs, UINTN Count)
+{
+  UINT64 Sum = 0;
+  for (UINTN I = 0; I < Count; I++) {
+    if (Descs[I].MemoryType == Conv && Descs[I].ResourceType == SYS_MEM) {
+      Sum += Descs[I].Length;
+    }
+  }
+  return Sum;
+}
+
+STATIC BOOLEAN
+ShengHasUsableDxeHeap (CONST EFI_MEMORY_REGION_DESCRIPTOR *Descs, UINTN Count)
+{
+  for (UINTN I = 0; I < Count; I++) {
+    if (AsciiStrCmp (Descs[I].Name, "DXE Heap") == 0 &&
+        Descs[I].MemoryType == Conv &&
+        Descs[I].ResourceType == SYS_MEM &&
+        Descs[I].Length >= 0x01000000ULL) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
 
 #define SHENG_SMEM_BASE              0x81D00000ULL
 #define SHENG_SMEM_SIZE              0x00200000U
@@ -228,10 +311,15 @@ ShengInitrd (CONST VOID *Fdt, SHENG_RAM_RANGE *Range)
 #define SHENG_RAM_PART_SDRAM         0x0EU
 #define SHENG_RAM_PART_SYS_MEMORY    1U
 
+#ifndef SHENG_SMEM_PTR_EXPR
+#define SHENG_SMEM_PTR_EXPR ((CONST UINT8 *)(UINTN)SHENG_SMEM_BASE)
+#endif
+
 STATIC BOOLEAN
 ShengSmemFindItem402 (OUT CONST UINT8 **OutPtr, OUT UINT32 *OutSize)
 {
-  CONST UINT8 *Smem = (CONST UINT8 *)(UINTN)SHENG_SMEM_BASE;
+  CONST UINT8 *Smem = SHENG_SMEM_PTR_EXPR;
+  if (Smem == NULL) { return FALSE; }
   UINT32 PtOff = SHENG_SMEM_SIZE - SHENG_SMEM_PTABLE_TAIL;
 
   /* 1. Search SMEM v12 $TOC -> global $PRT partition (0xFFFE/0xFFFE or 0xFFFF/0xFFFF). */
@@ -308,25 +396,27 @@ ShengSmemFindItem402 (OUT CONST UINT8 **OutPtr, OUT UINT32 *OutSize)
   return FALSE;
 }
 
-STATIC VOID
+STATIC UINT32
 ShengPrepareMemoryMapFromSmem (VOID)
 {
   CONST UINT8 *Tbl = NULL;
   UINT32 TblSz = 0;
-  SHENG_RAM_RANGE Free[SHENG_RANGE_LIMIT];
+  SHENG_RAM_RANGE Free[SHENG_WORK_LIMIT];
   UINTN FreeCount = 0, Count = 0;
   BOOLEAN HasHighBank = FALSE;
+  UINT64 TotalDram = 0;
+  UINT64 HighBankTop = 0;
 
-  if (!ShengSmemFindItem402 (&Tbl, &TblSz) || Tbl == NULL || TblSz < 24U) { return; }
+  if (!ShengSmemFindItem402 (&Tbl, &TblSz) || Tbl == NULL || TblSz < 24U) { return 1U; }
   UINT32 Magic1   = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 0U));
   UINT32 Magic2   = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 4U));
   UINT32 Version  = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 8U));
   UINT32 NumParts = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 16U));
   if (Magic1 != SHENG_RAM_PTABLE_MAGIC1 || Magic2 != SHENG_RAM_PTABLE_MAGIC2 ||
-      (Version != 1U && Version != 2U) || NumParts == 0U || NumParts > 32U) { return; }
+      (Version != 1U && Version != 2U) || NumParts == 0U || NumParts > 32U) { return 2U; }
 
   UINT32 EntrySz = (Version == 2U) ? 72U : 64U;
-  if (24U + NumParts * EntrySz > TblSz) { return; }
+  if (24U + NumParts * EntrySz > TblSz) { return 3U; }
 
   for (UINT32 I = 0; I < NumParts; I++) {
     CONST UINT8 *E = Tbl + 24U + I * EntrySz;
@@ -342,49 +432,56 @@ ShengPrepareMemoryMapFromSmem (VOID)
     if (Category != SHENG_RAM_PART_SDRAM || Type != SHENG_RAM_PART_SYS_MEMORY || UseLen == 0ULL) {
       continue;
     }
-    if (UseLen > MAX_UINT64 - Start) { return; }
+    if (UseLen > MAX_UINT64 - Start) { return 4U; }
     UINT64 Base = (Start + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
     UINT64 End  = (Start + UseLen) & ~SHENG_PAGE_MASK;
     if (Base >= End) { continue; }
     if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
-          (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return; }
-    if (Base >= 0x880000000ULL && Base <= 0x8C0000000ULL && End >= 0xA00000000ULL) {
-      HasHighBank = TRUE;
-    }
-    if (FreeCount == SHENG_RANGE_LIMIT) { return; }
+          (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return 5U; }
+    if (FreeCount == SHENG_WORK_LIMIT) { return 6U; }
     Free[FreeCount++] = (SHENG_RAM_RANGE){Base, End};
   }
-  if (!HasHighBank || FreeCount == 0) { return; }
+  if (!ShengSortAndCoalesce (Free, &FreeCount)) { return 7U; }
+  for (UINTN I = 0; I < FreeCount; I++) {
+    UINT64 Base = Free[I].Base;
+    UINT64 End  = Free[I].End;
+    if (Base <= 0x8C0000000ULL && End >= 0xA00000000ULL) { HasHighBank = TRUE; }
+    if (Base >= 0x880000000ULL && End > HighBankTop) { HighBankTop = End; }
+    TotalDram += End - Base;
+  }
+  if (!HasHighBank || TotalDram < 0x180000000ULL || TotalDram > 0x800000000ULL) { return 8U; }
 
-  /* Keep all firmware/ADSP/TZ/Display/UEFI regions (<0xBAB00000) and known hardware-locked
+  /* Keep all firmware/ADSP/TZ/Display/UEFI regions (<0xBAB00000) and verified hardware-locked
    * carveouts strictly out of Free[] across 8/12/16/24 GiB SKUs. */
-  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x80000000ULL, 0xBAB00000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD0000000ULL, 0xD0010000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD4D00000ULL, 0xD8000000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xF3800000ULL, 0x100000000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B8700000ULL, 0x8C0000000ULL})) {
-    return;
+  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x80000000ULL, 0xBAB00000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD0000000ULL, 0xD0010000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD4D00000ULL, 0xD8000000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xE7CB0000ULL, 0x100000000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B8700000ULL, 0x8C0000000ULL}, SHENG_WORK_LIMIT)) {
+    return 9U;
+  }
+  if (HighBankTop > SHENG_16G_RSVD_BASE) {
+    if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){SHENG_16G_RSVD_BASE, SHENG_16G_RSVD_END}, SHENG_WORK_LIMIT)) {
+      return 10U;
+    }
   }
   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
     EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
     BOOLEAN ExistingFree = D.MemoryType == Conv && D.ResourceType == SYS_MEM;
     if (!ExistingFree && D.Length != 0 && D.Length <= MAX_UINT64 - D.Address) {
-      if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){D.Address, D.Address + D.Length})) {
-        return;
+      if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){D.Address, D.Address + D.Length}, SHENG_WORK_LIMIT)) {
+        return 11U;
       }
     }
   }
 
-  BOOLEAN HasDxeHeap = FALSE;
   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
     EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
     BOOLEAN ExistingFree = D.MemoryType == Conv && D.ResourceType == SYS_MEM;
     if (!ExistingFree) {
-      if (!ShengAppend (D, D.Address, D.Address + D.Length, &Count)) { return; }
+      if (!ShengAppend (D, D.Address, D.Address + D.Length, &Count)) { return 12U; }
       continue;
     }
-    /* Keep DXE Heap in its original slot so DxeCore loads identically; all other
-     * SMEM-verified DRAM banks are emitted contiguously below without splitting at 8 GiB. */
     if (AsciiStrCmp (D.Name, "DXE Heap") != 0) {
       continue;
     }
@@ -394,15 +491,14 @@ ShengPrepareMemoryMapFromSmem (VOID)
       Base = (Base + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
       End &= ~SHENG_PAGE_MASK;
       if (Base >= End) { continue; }
-      if (!ShengAppend (D, Base, End, &Count)) { return; }
-      HasDxeHeap = TRUE;
+      if (!ShengAppend (D, Base, End, &Count)) { return 13U; }
     }
   }
-  if (!HasDxeHeap) { return; }
+  if (!ShengHasUsableDxeHeap (mPrepared, Count)) { return 14U; }
 
   for (UINTN I = 0; I < Count; I++) {
     if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){mPrepared[I].Address,
-        mPrepared[I].Address + mPrepared[I].Length})) { return; }
+        mPrepared[I].Address + mPrepared[I].Length}, SHENG_WORK_LIMIT)) { return 15U; }
   }
   EFI_MEMORY_REGION_DESCRIPTOR SmemRamDesc = {
     "SMEM RAM", 0, 0, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN
@@ -410,101 +506,134 @@ ShengPrepareMemoryMapFromSmem (VOID)
   for (UINTN I = 0; I < FreeCount; I++) {
     UINT64 Base = (Free[I].Base + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
     UINT64 End  = Free[I].End & ~SHENG_PAGE_MASK;
-    if (!ShengAppend (SmemRamDesc, Base, End, &Count)) { return; }
+    if (!ShengAppend (SmemRamDesc, Base, End, &Count)) { return 16U; }
   }
-  mPreparedCount = Count;
+
+  mPreparedCount              = Count;
+  mMemSummary.Source          = ShengMemSrcSmem;
+  mMemSummary.TotalDramBytes  = TotalDram;
+  mMemSummary.UsableConvBytes = ShengSumConvBytes (mPrepared, Count);
+  mMemSummary.HighBankTop     = HighBankTop;
+  mMemSummary.DescriptorCount = (UINT32)Count;
+  return 0U;
 }
 
-STATIC VOID
+STATIC UINT32
 ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
 {
-  SHENG_RAM_RANGE Free[SHENG_RANGE_LIMIT];
-  SHENG_RAM_RANGE Reserved[SHENG_RANGE_LIMIT];
+  SHENG_RAM_RANGE Free[SHENG_WORK_LIMIT];
+  SHENG_RAM_RANGE Reserved[SHENG_WORK_LIMIT];
   SHENG_RAM_RANGE Inputs[2];
   UINTN FreeCount = 0, ReservedCount = 0, Count = 0;
-  INT32 Root, Memory, Res, Length, Mpss;
+  INT32 Root, Res, Length, Mpss;
   CONST VOID *Value;
   BOOLEAN MpssDisabled;
 
   mPreparedCount = 0;
-  if (Fdt == NULL || ((UINTN)Fdt & 3) || FdtCheckHeader (Fdt) != 0) { return; }
+  if (Fdt == NULL || ((UINTN)Fdt & 3) || FdtCheckHeader (Fdt) != 0) { return 1U; }
   Root = FdtPathOffset (Fdt, "/");
-  Memory = FdtPathOffset (Fdt, "/memory");
   Res = FdtPathOffset (Fdt, "/reserved-memory");
-  // Dynamic FDT RAM map for all sheng SKUs (8 GiB, 12 GiB, 16 GiB, etc.).
-  if (Root < 0 || Memory < 0 || Res < 0 ||
+  if (Root < 0 || Res < 0 ||
       !ShengTwoCells (Fdt, Root, "#address-cells") || !ShengTwoCells (Fdt, Root, "#size-cells") ||
-      !ShengTwoCells (Fdt, Res, "#address-cells") || !ShengTwoCells (Fdt, Res, "#size-cells")) { return; }
-  Value = FdtGetProp (Fdt, Memory, "ddr_size", &Length);
-  if ((Value != NULL && (Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) < 4 ||
-                         Fdt32ToCpu (ReadUnaligned32 (Value)) > 32)) ||
-      !ShengEnabled (Fdt, Memory) || !ShengRanges (Fdt, Memory, Free, &FreeCount) ||
-      FreeCount == 0) { return; }
-  Inputs[0] = (SHENG_RAM_RANGE){0, 0};
-  BOOLEAN HasInitrd = ShengInitrd (Fdt, &Inputs[0]);
-  BOOLEAN HasHighBank = FALSE;
-  UINT64 HighBankTop = 0;
-  for (UINTN I = 0; I < FreeCount; I++) {
-    UINT64 Base = Free[I].Base;
-    UINT64 End = Free[I].End;
-    if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
-          (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return; }
-    if (Base >= 0x880000000ULL && Base <= 0x8c0000000ULL && End >= 0xa00000000ULL) { HasHighBank = TRUE; }
-    if (Base >= 0x880000000ULL && End > HighBankTop) { HighBankTop = End; }
-    for (UINTN J = 0; J < I; J++) {
-      if (Base < Free[J].End && End > Free[J].Base) { return; }
+      !ShengTwoCells (Fdt, Res, "#address-cells") || !ShengTwoCells (Fdt, Res, "#size-cells")) { return 2U; }
+
+  /* Collect ALL enabled root device_type="memory" nodes (handles /memory, /memory@80000000, multi-node FDTs). */
+  BOOLEAN FoundMemory = FALSE;
+  UINT32 DdrSize = 0;
+  for (INT32 Node = FdtFirstSubnode (Fdt, Root); Node >= 0; Node = FdtNextSubnode (Fdt, Node)) {
+    CONST CHAR8 *Type = FdtGetProp (Fdt, Node, "device_type", &Length);
+    if (Type == NULL || Length != 7 || CompareMem (Type, "memory", 7) != 0) { continue; }
+    if (!ShengEnabled (Fdt, Node)) { continue; }
+    FoundMemory = TRUE;
+    if (!ShengRanges (Fdt, Node, Free, &FreeCount, SHENG_WORK_LIMIT)) { return 3U; }
+    if (DdrSize == 0) {
+      Value = FdtGetProp (Fdt, Node, "ddr_size", &Length);
+      if (Value != NULL && Length == 4) {
+        DdrSize = Fdt32ToCpu (ReadUnaligned32 (Value));
+      }
     }
   }
-  if (!HasHighBank) { return; }
-  for (INT32 Node = FdtFirstSubnode (Fdt, Res); Node >= 0; Node = FdtNextSubnode (Fdt, Node)) {
-    if (ShengEnabled (Fdt, Node) && !ShengRanges (Fdt, Node, Reserved, &ReservedCount)) { return; }
+  if (!FoundMemory || FreeCount == 0 || (DdrSize != 0 && (DdrSize < 4 || DdrSize > 32))) { return 4U; }
+
+  for (UINTN I = 0; I < FreeCount; I++) {
+    UINT64 Base = Free[I].Base;
+    UINT64 End  = Free[I].End;
+    if (!((Base >= 0x80000000ULL && End <= 0x100000000ULL) ||
+          (Base >= 0x880000000ULL && End <= 0x1000000000ULL))) { return 5U; }
   }
-  // Preserve the FDT reservation block, including entries outside /reserved-memory.
-  UINT32 Total = FdtTotalSize (Fdt);
+  if (!ShengSortAndCoalesce (Free, &FreeCount)) { return 6U; }
+
+  BOOLEAN HasHighBank = FALSE;
+  UINT64 HighBankTop = 0;
+  UINT64 TotalDram = 0;
+  for (UINTN I = 0; I < FreeCount; I++) {
+    UINT64 Base = Free[I].Base;
+    UINT64 End  = Free[I].End;
+    if (Base <= 0x8C0000000ULL && End >= 0xA00000000ULL) { HasHighBank = TRUE; }
+    if (Base >= 0x880000000ULL && End > HighBankTop) { HighBankTop = End; }
+    TotalDram += End - Base;
+  }
+  if (!HasHighBank || TotalDram < 0x180000000ULL || TotalDram > 0x800000000ULL) { return 7U; }
+
+  Inputs[0] = (SHENG_RAM_RANGE){0, 0};
+  BOOLEAN HasInitrd = ShengInitrd (Fdt, &Inputs[0]);
+
+  for (INT32 Node = FdtFirstSubnode (Fdt, Res); Node >= 0; Node = FdtNextSubnode (Fdt, Node)) {
+    if (ShengEnabled (Fdt, Node) && !ShengRanges (Fdt, Node, Reserved, &ReservedCount, SHENG_WORK_LIMIT)) {
+      return 8U;
+    }
+  }
+  /* Preserve the FDT memreserve block, including entries outside /reserved-memory. */
+  UINT32 Total  = FdtTotalSize (Fdt);
   UINT32 Offset = Fdt32ToCpu (ReadUnaligned32 ((CONST UINT8 *)Fdt + 16));
   BOOLEAN Terminated = FALSE;
-  if (Total < 40 || Total > SIZE_4MB || Offset < 40 || (Offset & 7)) { return; }
+  if (Total < 40 || Total > SHENG_FDT_LIMIT || Offset < 40 || (Offset & 3)) { return 9U; }
   while (Offset <= Total && Total - Offset >= 16) {
     UINT64 Base = Fdt64ToCpu (ReadUnaligned64 ((CONST UINT8 *)Fdt + Offset));
     UINT64 Size = Fdt64ToCpu (ReadUnaligned64 ((CONST UINT8 *)Fdt + Offset + 8));
     Offset += 16;
     if (Base == 0 && Size == 0) { Terminated = TRUE; break; }
-    if (Size > MAX_UINT64 - Base || ReservedCount == SHENG_RANGE_LIMIT) { return; }
+    if (Size > MAX_UINT64 - Base || ReservedCount == SHENG_WORK_LIMIT) { return 10U; }
     Reserved[ReservedCount++] = (SHENG_RAM_RANGE){Base, Base + Size};
   }
-  if (!Terminated) { return; }
+  if (!Terminated) { return 11U; }
+
   for (UINTN I = 0; I < ReservedCount; I++) {
-    if (!ShengCut (Free, &FreeCount, Reserved[I])) { return; }
+    SHENG_RAM_RANGE Cut = Reserved[I];
+    if (Cut.End > MAX_UINT64 - SHENG_PAGE_MASK) { return 12U; }
+    Cut.Base &= ~SHENG_PAGE_MASK;
+    Cut.End   = (Cut.End + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
+    if (!ShengCut (Free, &FreeCount, Cut, SHENG_WORK_LIMIT)) { return 12U; }
   }
-  // Keep ADSP fixed DMA buffers AND hardware-locked reserved regions not always listed in /reserved-memory
-  // strictly out of Free[] so neither static entries nor lines 357..361 can ever hand them to Windows:
-  //   - 0xA8000000..0xB8000000 (contains ABL/kernel/display reserved regions)
-  //   - 0xF3800000..0xFF800000 (HyperOS 3 Gunyah trust_ui_vm + oem_vm 128 MiB + safety margin)
-  //   - 0x8B9D00000..0x8C0000000 (covers 12 GiB hole at 0x8B9D00000 and 8 GiB SEA boundary at 0x8BB300000)
-  // High DRAM bank (0x8C0000000..HighBankTop) is exposed in full across 8/12/16/24 GB SKUs
-  // (~6.9/10.9/14.9/22.9 GiB usable RAM): Linux's top-of-RAM /proc/iomem reservation was proven
-  // via dmesg + debugfs memblock/reserved to be Linux's own software 768 MiB CMA + vmemmap (RSV_KERN),
-  // NOT an ABL/TZ/XPU hardware lock; all real FDT /reserved-memory and /memreserve/ entries are cut above.
-  (VOID)HighBankTop;
-  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xa8000000ULL, 0xb8000000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}) ||
-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B8700000ULL, 0x8c0000000ULL}) ||
-      (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
+
+  /* Universal SM8550/sheng hardware-locked carveouts across 8/12/16/24 GiB SKUs. */
+  if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xA8000000ULL, 0xB8000000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD0000000ULL, 0xD0010000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD4D00000ULL, 0xD8000000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xE7CB0000ULL, 0x100000000ULL}, SHENG_WORK_LIMIT) ||
+      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B8700000ULL, 0x8C0000000ULL}, SHENG_WORK_LIMIT) ||
+      (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) {
+    return 13U;
+  }
+  if (HighBankTop > SHENG_16G_RSVD_BASE) {
+    if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){SHENG_16G_RSVD_BASE, SHENG_16G_RSVD_END}, SHENG_WORK_LIMIT)) {
+      return 13U;
+    }
+  }
+
   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
     if (I == 0 && !HasInitrd) { continue; }
     if (!((Inputs[I].Base >= 0x80000000ULL && Inputs[I].End <= 0x100000000ULL) ||
-          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0x1000000000ULL))) { return; }
+          (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0x1000000000ULL))) { return 14U; }
     Inputs[I].Base &= ~SHENG_PAGE_MASK;
-    Inputs[I].End = (Inputs[I].End + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
-    if (!ShengCut (Free, &FreeCount, Inputs[I])) { return; }
+    Inputs[I].End   = (Inputs[I].End + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
+    if (!ShengCut (Free, &FreeCount, Inputs[I], SHENG_WORK_LIMIT)) { return 14U; }
   }
+
   Mpss = FdtPathOffset (Fdt, "/reserved-memory/mpss_region@89800000");
   Value = Mpss < 0 ? NULL : FdtGetProp (Fdt, Mpss, "status", &Length);
   MpssDisabled = Value != NULL && Length == 9 && CompareMem (Value, "disabled", 9) == 0;
-  (VOID)MpssDisabled;
 
   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
     EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
@@ -514,79 +643,113 @@ ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
       AsciiStrCmp (D.Name, "RSRV1") == 0 || AsciiStrCmp (D.Name, "PIL Reserved gap1") == 0 ||
       AsciiStrCmp (D.Name, "NOMAP FFE00000") == 0 ||
       (MpssDisabled && AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0);
-    // Existing free memory is also bounded by the live bank table. In particular,
-    // the stale 0xe671d000 run must not include the inaccessible firmware gap.
     BOOLEAN ExistingFree = D.MemoryType == Conv && D.ResourceType == SYS_MEM;
     if (!Reclaim && !ExistingFree) {
-      if (!ShengAppend (D, D.Address, D.Address + D.Length, &Count)) { return; }
+      if (!ShengAppend (D, D.Address, D.Address + D.Length, &Count)) { return 15U; }
       continue;
     }
-    SHENG_RAM_RANGE Keep[SHENG_RANGE_LIMIT] = {{D.Address, D.Address + D.Length}};
+    /* Non-"DXE Heap" static free placeholders are superseded by the live FDT Free[] list emitted below,
+     * avoiding redundant hole-splitting descriptors on fragmented 12/16 GiB device trees. */
+    if (ExistingFree && AsciiStrCmp (D.Name, "DXE Heap") != 0) {
+      continue;
+    }
+    SHENG_RAM_RANGE Keep[SHENG_WORK_LIMIT] = {{D.Address, D.Address + D.Length}};
     UINTN KeepCount = 1;
     for (UINTN J = 0; J < FreeCount; J++) {
       UINT64 Base = MAX (D.Address, Free[J].Base);
-      UINT64 End = MIN (D.Address + D.Length, Free[J].End);
-      Base = (Base + 0xfff) & ~0xfffULL;
-      End &= ~0xfffULL;
+      UINT64 End  = MIN (D.Address + D.Length, Free[J].End);
+      Base = (Base + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
+      End &= ~SHENG_PAGE_MASK;
       if (Base >= End) { continue; }
       EFI_MEMORY_REGION_DESCRIPTOR Available = ExistingFree ? D : ShengFreeDescriptor ();
       if (!ShengAppend (Available, Base, End, &Count) ||
-          !ShengCut (Keep, &KeepCount, (SHENG_RAM_RANGE){Base, End})) { return; }
+          !ShengCut (Keep, &KeepCount, (SHENG_RAM_RANGE){Base, End}, SHENG_WORK_LIMIT)) { return 16U; }
     }
-    // Unproven parts stay reserved, including active firmware and peripheral ranges.
     for (UINTN J = 0; J < KeepCount; J++) {
       EFI_MEMORY_REGION_DESCRIPTOR Held = D;
       if (ExistingFree) {
         Held.ResourceType = MEM_RES;
-        Held.MemoryType = Reserv;
-        Held.HobOption = HobOnlyNoCacheSetting;
-        // Boot inputs are explicitly mapped below.
+        Held.MemoryType   = Reserv;
+        Held.HobOption    = HobOnlyNoCacheSetting;
+        CopyMem (Held.Name, "ABL reserved", sizeof ("ABL reserved"));
         for (UINTN K = 0; K < ARRAY_SIZE (Inputs); K++) {
+          if (K == 0 && !HasInitrd) { continue; }
           if (Inputs[K].Base < Keep[J].End && Inputs[K].End > Keep[J].Base) {
             Held.HobOption = AddMem;
             break;
           }
         }
       }
-      if (!ShengAppend (Held, Keep[J].Base, Keep[J].End, &Count)) { return; }
+      if (!ShengAppend (Held, Keep[J].Base, Keep[J].End, &Count)) { return 17U; }
     }
   }
-  // Map handoff inputs that lie in gaps in the original firmware map.
+
+  /* Map handoff inputs that lie in gaps in the original firmware map. */
   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
     if (I == 0 && !HasInitrd) { continue; }
-    SHENG_RAM_RANGE Missing[SHENG_RANGE_LIMIT] = {Inputs[I]};
+    SHENG_RAM_RANGE Missing[SHENG_WORK_LIMIT] = {Inputs[I]};
     UINTN MissingCount = 1;
     for (UINTN J = 0; J < Count; J++) {
       if (!ShengCut (Missing, &MissingCount, (SHENG_RAM_RANGE){mPrepared[J].Address,
-          mPrepared[J].Address + mPrepared[J].Length})) { return; }
+          mPrepared[J].Address + mPrepared[J].Length}, SHENG_WORK_LIMIT)) { return 18U; }
     }
     EFI_MEMORY_REGION_DESCRIPTOR Held = {
       "ABL input", 0, 0, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN
     };
     for (UINTN J = 0; J < MissingCount; J++) {
-      if (!ShengAppend (Held, Missing[J].Base, Missing[J].End, &Count)) { return; }
+      if (!ShengAppend (Held, Missing[J].Base, Missing[J].End, &Count)) { return 18U; }
     }
   }
-  // Add bank fragments omitted by the static map, including the 30 MiB high run.
+
+  /* Emit remaining bank fragments omitted by the static map (including 12/16/24 GiB high-bank extension). */
   for (UINTN I = 0; I < Count; I++) {
     if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){mPrepared[I].Address,
-        mPrepared[I].Address + mPrepared[I].Length})) { return; }
+        mPrepared[I].Address + mPrepared[I].Length}, SHENG_WORK_LIMIT)) { return 19U; }
   }
   for (UINTN I = 0; I < FreeCount; I++) {
-    UINT64 Base = (Free[I].Base + 0xfff) & ~0xfffULL;
-    UINT64 End = Free[I].End & ~0xfffULL;
-    if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }
+    UINT64 Base = (Free[I].Base + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
+    UINT64 End  = Free[I].End & ~SHENG_PAGE_MASK;
+    if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return 19U; }
   }
-  mPreparedCount = Count;
+  if (!ShengHasUsableDxeHeap (mPrepared, Count)) { return 20U; }
+
+  mPreparedCount              = Count;
+  mMemSummary.Source          = ShengMemSrcFdt;
+  mMemSummary.TotalDramBytes  = TotalDram;
+  mMemSummary.UsableConvBytes = ShengSumConvBytes (mPrepared, Count);
+  mMemSummary.HighBankTop     = HighBankTop;
+  mMemSummary.DescriptorCount = (UINT32)Count;
+  return 0U;
 }
 
 VOID
 ShengPrepareMemoryMap (IN CONST VOID *Fdt)
 {
   mPreparedCount = 0;
-  ShengPrepareMemoryMapFromFdt (Fdt);
+  ZeroMem (&mMemSummary, sizeof (mMemSummary));
+  mMemSummary.Magic   = SHENG_HW_INFO_MAGIC;
+  mMemSummary.Version = SHENG_HW_INFO_VERSION;
+
+  UINT32 FdtRc = ShengPrepareMemoryMapFromFdt (Fdt);
+  mMemSummary.FdtFailCode = FdtRc;
   if (mPreparedCount == 0) {
-    ShengPrepareMemoryMapFromSmem ();
+    UINT32 SmemRc = ShengPrepareMemoryMapFromSmem ();
+    mMemSummary.SmemFailCode = SmemRc;
+    if (mPreparedCount == 0) {
+      mMemSummary.Source          = ShengMemSrcStatic;
+      mMemSummary.TotalDramBytes  = 8ULL << 30;
+      mMemSummary.UsableConvBytes = ShengSumConvBytes (gMemoryDescriptor, ARRAY_SIZE (gMemoryDescriptor));
+      mMemSummary.HighBankTop     = 0xA00000000ULL;
+      mMemSummary.DescriptorCount = (UINT32)ARRAY_SIZE (gMemoryDescriptor);
+    }
+  }
+}
+
+VOID
+ShengGetMemorySummary (OUT SHENG_MEM_SUMMARY *Out)
+{
+  if (Out != NULL) {
+    CopyMem (Out, &mMemSummary, sizeof (mMemSummary));
   }
 }
 
@@ -595,7 +758,6 @@ GetMemoryMap (
   OUT EFI_MEMORY_REGION_DESCRIPTOR **MemoryDescriptor,
   OUT UINT8                         *MemoryDescriptorCount)
 {
-  // Pass Data
   *MemoryDescriptor      = mPreparedCount ? mPrepared : gMemoryDescriptor;
   *MemoryDescriptorCount = mPreparedCount ? (UINT8)mPreparedCount : ARRAY_SIZE (gMemoryDescriptor);
 }

@@ -80,6 +80,7 @@ jobs:
 
           # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables + Open-Source UFS + Deferred PCIe0 ECAM into sheng.fdf
           shutil.copy2("winuefi/Include/BootResetCore.h", pkg / "Include/BootResetCore.h")
+          shutil.copy2("winuefi/Include/ShengHwInfo.h", pkg / "Include/ShengHwInfo.h")
           shutil.copy2("winuefi/Include/ShengWindowsPrep.h", pkg / "Include/ShengWindowsPrep.h")
           shutil.copytree("winuefi/Drivers/ShengUfsHcDxe", pkg / "Drivers/ShengUfsHcDxe", dirs_exist_ok=True)
           shutil.copytree("winuefi/Drivers/ShengPcie0Dxe", pkg / "Drivers/ShengPcie0Dxe", dirs_exist_ok=True)
@@ -305,6 +306,9 @@ jobs:
                   "    LogHdr[1] = Pos;\n"
                   "    WriteBackDataCacheRange ((VOID *)(UINTN)0xA7605000ULL, 0x7000U);\n"
                   "  }\n"
+                  "  if (InterruptState) {\n"
+                  "    ArmEnableInterrupts ();\n"
+                  "  }\n"
                   "  /* SHENG_SILENT_FB: never draw Mu-Silicium or KernelErrataPatcherLib debug logs onto screen */\n"
                   "  return NumberOfBytes;\n\n"
                   "  // Write Debug Message to Frame Buffer"
@@ -316,6 +320,9 @@ jobs:
                   assert "  // Write Debug Message to Frame Buffer" in ftxt, "FrameBufferSerialPortLib hook missing!"
                   fb_ser.write_text(ftxt.replace(
                       "  // Write Debug Message to Frame Buffer",
+                      "  if (InterruptState) {\n"
+                      "    ArmEnableInterrupts ();\n"
+                      "  }\n"
                       "  /* SHENG_SILENT_FB: never draw Mu-Silicium or KernelErrataPatcherLib debug logs onto screen */\n"
                       "  return NumberOfBytes;\n\n"
                       "  // Write Debug Message to Frame Buffer",
@@ -399,6 +406,7 @@ jobs:
           pbm_inf.write_text(itxt)
           shutil.copy2(pkg / "Include/ShengBootGuard.h", pbm_dir / "ShengBootGuard.h")
           shutil.copy2("winuefi/Include/BootResetCore.h", pbm_dir / "BootResetCore.h")
+          shutil.copy2("winuefi/Include/ShengHwInfo.h", pbm_dir / "ShengHwInfo.h")
           shutil.copy2("winuefi/Include/ShengWindowsPrep.h", pbm_dir / "ShengWindowsPrep.h")
           shutil.copy2("winuefi/Include/SharkyBootMenuFont.h", pbm_dir / "SharkyBootMenuFont.h")
           shutil.copy2("winuefi/Include/SharkyBootMenu.h", pbm_dir / "SharkyBootMenu.h")
