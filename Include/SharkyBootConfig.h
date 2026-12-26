@@ -60,6 +60,8 @@ typedef struct {
   char                    WindowsLabel[SHARKY_CFG_LABEL_CAP];
   char                    MacOsLabel[SHARKY_CFG_LABEL_CAP];
   char                    AndroidLabel[SHARKY_CFG_LABEL_CAP];
+  char                    SlotALabel[SHARKY_CFG_LABEL_CAP];
+  char                    SlotBLabel[SHARKY_CFG_LABEL_CAP];
   char                    FastbootLabel[SHARKY_CFG_LABEL_CAP];
   sharky_u32              CustomCount;
   SHARKY_CFG_CUSTOM_ENTRY Custom[SHARKY_CFG_MAX_CUSTOM];
@@ -361,6 +363,8 @@ SharkyInitBootCfg (SHARKY_BOOT_CFG *Cfg)
   Cfg->WindowsLabel[0] = '\0';
   Cfg->MacOsLabel[0] = '\0';
   Cfg->AndroidLabel[0] = '\0';
+  Cfg->SlotALabel[0] = '\0';
+  Cfg->SlotBLabel[0] = '\0';
   Cfg->FastbootLabel[0] = '\0';
   Cfg->CustomCount = 0u;
   for (sharky_u32 i = 0u; i < SHARKY_CFG_MAX_CUSTOM; i++) {
@@ -432,6 +436,10 @@ SharkyParseBootCfg (const char *Data, sharky_usize Len, SHARKY_BOOT_CFG *Cfg)
       SharkyStrCopy (Cfg->MacOsLabel, sizeof (Cfg->MacOsLabel), Val);
     } else if (SharkyStrCaseEq (Key, "android_label") || SharkyStrCaseEq (Key, "hyperos_label")) {
       SharkyStrCopy (Cfg->AndroidLabel, sizeof (Cfg->AndroidLabel), Val);
+    } else if (SharkyStrCaseEq (Key, "slot_a_label")) {
+      SharkyStrCopy (Cfg->SlotALabel, sizeof (Cfg->SlotALabel), Val);
+    } else if (SharkyStrCaseEq (Key, "slot_b_label")) {
+      SharkyStrCopy (Cfg->SlotBLabel, sizeof (Cfg->SlotBLabel), Val);
     } else if (SharkyStrCaseEq (Key, "fastboot_label")) {
       SharkyStrCopy (Cfg->FastbootLabel, sizeof (Cfg->FastbootLabel), Val);
     } else if (SharkyStrCaseEq (Key, "entry") && Cfg->CustomCount < SHARKY_CFG_MAX_CUSTOM) {
@@ -534,6 +542,16 @@ SharkyFormatBootCfg (const SHARKY_BOOT_CFG *Cfg, char *Out, sharky_usize Cap)
   if (Cfg->AndroidLabel[0] != '\0') {
     SharkyAppendStr (Out, Cap, &Pos, "android_label=");
     SharkyAppendStr (Out, Cap, &Pos, Cfg->AndroidLabel);
+    SharkyAppendStr (Out, Cap, &Pos, "\n");
+  }
+  if (Cfg->SlotALabel[0] != '\0') {
+    SharkyAppendStr (Out, Cap, &Pos, "slot_a_label=");
+    SharkyAppendStr (Out, Cap, &Pos, Cfg->SlotALabel);
+    SharkyAppendStr (Out, Cap, &Pos, "\n");
+  }
+  if (Cfg->SlotBLabel[0] != '\0') {
+    SharkyAppendStr (Out, Cap, &Pos, "slot_b_label=");
+    SharkyAppendStr (Out, Cap, &Pos, Cfg->SlotBLabel);
     SharkyAppendStr (Out, Cap, &Pos, "\n");
   }
   if (Cfg->FastbootLabel[0] != '\0') {

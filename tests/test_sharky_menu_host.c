@@ -1012,5 +1012,40 @@ main (int argc, char **argv)
 
     printf ("[PASS] SharkyParseUniXnuToml() & macos_label/once=macos config round-trip\n");
   }
+
+  /* Quad-boot dual-slot helpers & slot_a_label/slot_b_label round-trip */
+  {
+    assert (SharkySlotIsBootableOs (SharkyBootImgDualboot) == 1u);
+    assert (SharkySlotIsBootableOs (SharkyBootImgHyperOs) == 1u);
+    assert (SharkySlotIsBootableOs (SharkyBootImgUefi) == 0u);
+    assert (SharkyShouldShowBothBootSlots (SharkyBootImgDualboot, SharkyBootImgDualboot, 0u, 0u) == 1u);
+    assert (SharkyShouldShowBothBootSlots (SharkyBootImgDualboot, SharkyBootImgHyperOs, 0u, 0u) == 0u);
+    assert (SharkyShouldShowBothBootSlots (SharkyBootImgDualboot, SharkyBootImgHyperOs, 1u, 0u) == 1u);
+
+    sharky_u32 Sdam2 = 0u;
+    assert (SharkyDecideTargetSlotBoot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgDualboot, SharkySlotA, &Sdam2) == SharkySwitchWarmDualboot);
+    assert (Sdam2 == 1u);
+    assert (SharkyDecideTargetSlotBoot (SharkySlotA, SharkyBootImgDualboot, SharkyBootImgDualboot, SharkySlotB, &Sdam2) == SharkySwitchToSlotB);
+    assert (Sdam2 == 1u);
+    assert (SharkyDecideTargetSlotBoot (SharkySlotB, SharkyBootImgDualboot, SharkyBootImgHyperOs, SharkySlotB, &Sdam2) == SharkySwitchAlreadyHyperOs);
+    assert (Sdam2 == 0u);
+
+    SHARKY_BOOT_CFG CfgA, CfgB;
+    SharkyInitBootCfg (&CfgA);
+    static const char kQuadCfg[] =
+      "slot_a_label=PixelOS 17\n"
+      "slot_b_label=Debian\n"
+      "default=Debian\n";
+    SharkyParseBootCfg (kQuadCfg, strlen (kQuadCfg), &CfgA);
+    assert (strcmp (CfgA.SlotALabel, "PixelOS 17") == 0);
+    assert (strcmp (CfgA.SlotBLabel, "Debian") == 0);
+    char OutCfg[1024];
+    size_t OutLen = SharkyFormatBootCfg (&CfgA, OutCfg, sizeof (OutCfg));
+    SharkyInitBootCfg (&CfgB);
+    SharkyParseBootCfg (OutCfg, OutLen, &CfgB);
+    assert (strcmp (CfgB.SlotALabel, "PixelOS 17") == 0);
+    assert (strcmp (CfgB.SlotBLabel, "Debian") == 0);
+    printf ("[PASS] Quad-boot dual-slot helpers & slot_a_label/slot_b_label round-trip\n");
+  }
   return 0;
 }

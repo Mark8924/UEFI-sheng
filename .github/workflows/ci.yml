@@ -35,10 +35,13 @@ jobs:
           make -C winuefi/BootShim FD_BASE=0xA7100000 FD_SIZE=0x00300000
           ls -lh winuefi/BootShim/BootShim.Dualboot.bin
 
-      - name: Clone Project-Silicium / uefi-sheng base (shallow)
+      - name: Clone Project-Silicium / uefi-sheng base (pinned e0dcc114)
         run: |
-          git clone --depth 1 --branch sheng --recurse-submodules --shallow-submodules \
-            https://github.com/UniXNU/uefi-sheng.git uefi-src
+          git init uefi-src
+          git -C uefi-src remote add origin https://github.com/UniXNU/uefi-sheng.git
+          git -C uefi-src fetch --depth 1 origin e0dcc114
+          git -C uefi-src checkout --detach FETCH_HEAD
+          git -C uefi-src submodule update --init --recursive --depth 1
 
       - name: Patch uefi-sheng for pure Windows 11 ARM64 + Sheng ACPI tables
         run: |
