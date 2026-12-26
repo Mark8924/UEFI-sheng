@@ -12,6 +12,7 @@
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include "../../Include/ShengWindowsPrep.h"
 
 #define PA_GCC                  0x00100000ULL
 #define PA_QUP1_SE0_I2C         0x00A80000ULL
@@ -871,15 +872,90 @@ ShengUsb3ColdBootInit (
   (VOID)PipeCbcr; (VOID)QmpOk; (VOID)PsWr; (VOID)UsbSts; (VOID)SnpsId;
 }
 
-EFI_STATUS
+/* Configure Windows-only apps_smmu bypass context bank for USB0 (0x0040) and
+ * QUP1/QUP2 DMA (0x00A3, 0x00B6, 0x0423, 0x0436). Deferred out of SEC so macOS
+ * sees all non-display/non-UFS stream IDs completely unrouted. */
+STATIC VOID
+ShengConfigureWindowsSmmuBypass (VOID)
+{
+  CONST UINT16 BypassStreams[] = {
+    0x0040U,                                        /* USB0 DWC3 */
+    0x00A3U, 0x00B6U, 0x0423U, 0x0436U              /* QUP1 & QUP2 DMA */
+  };
+  CONST UINTN SmmuBase = 0x15000000ULL;
+  UINT32 Idr0 = MmioRead32 (SmmuBase + 0x20U);
+  UINT32 Idr1 = MmioRead32 (SmmuBase + 0x24U);
+  UINT32 Idr2 = MmioRead32 (SmmuBase + 0x28U);
+  UINT32 SmrCount = Idr0 & 0xFFU;
+  UINT32 Banks = Idr1 & 0xFFU;
+  UINT32 Pages = 1U << (((Idr1 >> 28) & 7U) + 1U);
+
+  if (!(Idr0 & (1U << 30)) || !(Idr2 & (1U << 12))) { return; }
+  if ((Idr1 >> 31) || SmrCount == 0U || Pages > 128U || Banks < 2U || Banks > 128U) { return; }
+  if (SmrCount > 128U) { SmrCount = 128U; }
+
+  UINT32 Bank = Banks - 1U;
+  UINTN  CbOff = (UINTN)(Pages + Bank) * 4096U;
+  UINT32 Sctlr = MmioRead32 (SmmuBase + CbOff);
+  if (Sctlr & 1U) { return; } /* Never disturb an active context bank */
+
+  MmioWrite32 (SmmuBase + CbOff, 0U);
+  MmioWrite32 (SmmuBase + 0x1800U + 4U * Bank, 1U);       /* CBA2R.VA64 = 1 */
+  MmioWrite32 (SmmuBase + 0x1000U + 4U * Bank, 0x10000U); /* CBAR.TYPE = S1_TRANS_S2_BYPASS */
+  MemoryFence ();
+
+  if ((MmioRead32 (SmmuBase + CbOff) & 1U) != 0U ||
+      MmioRead32 (SmmuBase + 0x1800U + 4U * Bank) != 1U ||
+      MmioRead32 (SmmuBase + 0x1000U + 4U * Bank) != 0x10000U) {
+    return;
+  }
+
+  UINT32 Bound = 0U;
+  for (UINTN K = 0; K < ARRAY_SIZE (BypassStreams); K++) {
+    UINT16 Sid = BypassStreams[K];
+    UINT32 FreeSlot = 0xFFFFFFFFU;
+    BOOLEAN Matched = FALSE;
+    for (UINT32 I = 0; I < SmrCount; I++) {
+      UINT32 Smr = MmioRead32 (SmmuBase + 0x800U + 4U * I);
+      if (!(Smr & 0x80000000U)) {
+        if (FreeSlot == 0xFFFFFFFFU) { FreeSlot = I; }
+        continue;
+      }
+      UINT32 Mask = (Smr >> 16) & 0x7FFFU;
+      if (((Smr ^ Sid) & 0xFFFFU & ~Mask) == 0U) {
+        Matched = TRUE;
+        break;
+      }
+    }
+    if (!Matched && FreeSlot != 0xFFFFFFFFU) {
+      MmioWrite32 (SmmuBase + 0xC00U + 4U * FreeSlot, Bank);
+      MemoryFence ();
+      MmioWrite32 (SmmuBase + 0x800U + 4U * FreeSlot, 0x80000000U | Sid);
+      MemoryFence ();
+      Bound++;
+    }
+  }
+  DEBUG ((DEBUG_ERROR, "[SMMU] Windows USB0/QUP bypass OK: CB%u/%u bound=%u/%u\n",
+          Bank, Banks, Bound, (UINT32)ARRAY_SIZE (BypassStreams)));
+}
+
+STATIC BOOLEAN mWindowsPrepared = FALSE;
+
+STATIC EFI_STATUS
 EFIAPI
-ShengPcie0DxeEntry (
-  IN EFI_HANDLE        ImageHandle,
-  IN EFI_SYSTEM_TABLE  *SystemTable
+ShengPrepareForWindows (
+  IN SHENG_WINDOWS_PREP_PROTOCOL  *This
   )
 {
-  DEBUG ((DEBUG_ERROR, "ShengPcie0Dxe: Bringing up SM8550 PCIe0 RC + WCN7850 ECAM\n"));
+  (VOID)This;
+  if (mWindowsPrepared) {
+    return EFI_SUCCESS;
+  }
+  mWindowsPrepared = TRUE;
 
+  DEBUG ((DEBUG_ERROR, "ShengPcie0Dxe: Deferred Windows prep — USB0/QUP SMMU + PCIe0 RC + WCN7850 ECAM\n"));
+
+  ShengConfigureWindowsSmmuBypass ();
   EnableSleepClkAndRails ();
   ShengUsb3ColdBootInit ();
 
@@ -1190,4 +1266,33 @@ ShengPcie0DxeEntry (
 
   SetupPcie0SmmuCoherentIdentity ();
   return EFI_SUCCESS;
+}
+
+STATIC SHENG_WINDOWS_PREP_PROTOCOL mWindowsPrepProtocol = {
+  SHENG_WINDOWS_PREP_REVISION,
+  ShengPrepareForWindows
+};
+
+EFI_STATUS
+EFIAPI
+ShengPcie0DxeEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_GUID    PrepGuid = SHENG_WINDOWS_PREP_PROTOCOL_GUID;
+  EFI_HANDLE  Handle = NULL;
+  EFI_STATUS  Status;
+
+  (VOID)ImageHandle;
+  (VOID)SystemTable;
+
+  Status = gBS->InstallMultipleProtocolInterfaces (
+                  &Handle,
+                  &PrepGuid,
+                  &mWindowsPrepProtocol,
+                  NULL
+                  );
+  DEBUG ((DEBUG_ERROR, "ShengPcie0Dxe: Deferred Windows prep protocol installed -> %r (hardware untouched until Windows selected)\n", Status));
+  return Status;
 }

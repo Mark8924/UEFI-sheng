@@ -33,10 +33,13 @@ jobs:
           make -C winuefi/BootShim FD_BASE=0xA7100000 FD_SIZE=0x00300000
           ls -lh winuefi/BootShim/BootShim.Dualboot.bin
 
-      - name: Clone Project-Silicium / uefi-sheng base (shallow)
+      - name: Clone Project-Silicium / uefi-sheng base (pinned e0dcc114)
         run: |
-          git clone --depth 1 --branch sheng --recurse-submodules --shallow-submodules \
-            https://github.com/UniXNU/uefi-sheng.git uefi-src
+          git init uefi-src
+          git -C uefi-src remote add origin https://github.com/UniXNU/uefi-sheng.git
+          git -C uefi-src fetch --depth 1 origin e0dcc1144a02979a356271fa620bddb945475460
+          git -C uefi-src checkout --detach FETCH_HEAD
+          git -C uefi-src submodule update --init --recursive --depth 1
 
       - name: Patch uefi-sheng for pure Windows 11 ARM64 + Sheng ACPI tables
         run: |
@@ -57,22 +60,27 @@ jobs:
           lines = [l for l in db.read_text().splitlines() if "UNIXNU_ROOT" not in l]
           db.write_text("\n".join(lines) + "\n")
 
-          # 2. Strip UniXNUPkg & DarwinBootPkg references, and fix Binaries/sheng refs when SHENG_VENDOR_HW=0
+          # 2. Strip UniXNU UI app/ramdisk & ShengBootMemoryDxe, KEEP DarwinBootPkg/Driver/DarwinBoot.inf
+          shutil.copytree("winuefi/ThirdParty/DarwinBootPkg", Path("uefi-src/Platforms/Xiaomi/DarwinBootPkg"), dirs_exist_ok=True)
+          shutil.copytree("winuefi/ThirdParty/UniXNUPkg", Path("uefi-src/Platforms/Xiaomi/UniXNUPkg"), dirs_exist_ok=True)
           for rel in ["sheng.dsc", "sheng.fdf", "Include/DXE.inc", "Include/APRIORI.inc", "Include/RAW.inc"]:
               p = pkg / rel
               if p.is_file():
                   out = []
                   for l in p.read_text().splitlines():
-                      if "UniXNUPkg" in l or "DarwinBootPkg" in l or "ShengBootMemoryDxe" in l:
+                      if "UniXNUPkg" in l or "ShengBootMemoryDxe" in l:
                           continue
                       l = l.replace("Binaries/sheng/MdeModulePkg/", "MdeModulePkg/")
                       if rel in ("Include/APRIORI.inc", "Include/RAW.inc") and "Binaries/sheng/" in l:
                           continue
                       out.append(l)
                   p.write_text("\n".join(out) + "\n")
+          assert "DarwinBootPkg/Driver/DarwinBoot.inf" in (pkg / "sheng.dsc").read_text(), "DarwinBoot missing from sheng.dsc!"
+          assert "DarwinBootPkg/Driver/DarwinBoot.inf" in (pkg / "Include/DXE.inc").read_text(), "DarwinBoot missing from DXE.inc!"
 
-          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables + Open-Source UFS + PCIe0 ECAM into sheng.fdf
+          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables + Open-Source UFS + Deferred PCIe0 ECAM into sheng.fdf
           shutil.copy2("winuefi/Include/BootResetCore.h", pkg / "Include/BootResetCore.h")
+          shutil.copy2("winuefi/Include/ShengWindowsPrep.h", pkg / "Include/ShengWindowsPrep.h")
           shutil.copytree("winuefi/Drivers/ShengUfsHcDxe", pkg / "Drivers/ShengUfsHcDxe", dirs_exist_ok=True)
           shutil.copytree("winuefi/Drivers/ShengPcie0Dxe", pkg / "Drivers/ShengPcie0Dxe", dirs_exist_ok=True)
           fdf = pkg / "sheng.fdf"
@@ -366,12 +374,14 @@ jobs:
           itxt = pbm_inf.read_text().replace("\r\n", "\n")
           if "MdeModulePkg/MdeModulePkg.dec" not in itxt:
               itxt = itxt.replace("[Packages]\n", "[Packages]\n  MdeModulePkg/MdeModulePkg.dec\n", 1)
+          if "UniXNUPkg/UniXNUPkg.dec" not in itxt:
+              itxt = itxt.replace("[Packages]\n", "[Packages]\n  UniXNUPkg/UniXNUPkg.dec\n", 1)
           if "DevicePathLib" not in itxt:
               itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n  PrintLib\n  UefiLib\n  CacheMaintenanceLib\n", 1)
           elif "CacheMaintenanceLib" not in itxt:
               itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  CacheMaintenanceLib\n", 1)
           if "gEfiSimpleFileSystemProtocolGuid" not in itxt:
-              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n  gEfiUfsDeviceConfigProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n"
+              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n  gEfiUfsDeviceConfigProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n  gUniXNULoaderProtocolGuid\n"
           else:
               if "gEfiUfsDeviceConfigProtocolGuid" not in itxt:
                   itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiUfsDeviceConfigProtocolGuid\n", 1)
@@ -379,6 +389,8 @@ jobs:
                   itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n", 1)
               if "gEfiGraphicsOutputProtocolGuid" not in itxt:
                   itxt = itxt.replace("gEfiSimpleTextInProtocolGuid\n", "gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n", 1)
+              if "gUniXNULoaderProtocolGuid" not in itxt:
+                  itxt = itxt.replace("gEfiGraphicsOutputProtocolGuid\n", "gEfiGraphicsOutputProtocolGuid\n  gUniXNULoaderProtocolGuid\n", 1)
           if "gEfiGlobalVariableGuid" not in itxt:
               if "[Guids]\n" in itxt:
                   itxt = itxt.replace("[Guids]\n", "[Guids]\n  gEfiGlobalVariableGuid\n", 1)
@@ -387,6 +399,7 @@ jobs:
           pbm_inf.write_text(itxt)
           shutil.copy2(pkg / "Include/ShengBootGuard.h", pbm_dir / "ShengBootGuard.h")
           shutil.copy2("winuefi/Include/BootResetCore.h", pbm_dir / "BootResetCore.h")
+          shutil.copy2("winuefi/Include/ShengWindowsPrep.h", pbm_dir / "ShengWindowsPrep.h")
           shutil.copy2("winuefi/Include/SharkyBootMenuFont.h", pbm_dir / "SharkyBootMenuFont.h")
           shutil.copy2("winuefi/Include/SharkyBootMenu.h", pbm_dir / "SharkyBootMenu.h")
           shutil.copy2("winuefi/Include/SharkyBootConfig.h", pbm_dir / "SharkyBootConfig.h")

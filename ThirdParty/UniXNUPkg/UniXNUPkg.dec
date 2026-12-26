@@ -1,0 +1,24 @@
+## @file
+#  Minimal UniXNUPkg protocol declarations for DarwinBoot loader handoff.
+#  Derived from UniXNU/UniXNU (commit 4849c62d).
+#
+#  Copyright (c) 2026, UniXNU contributors. All rights reserved.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION = 0x00010019
+  PACKAGE_NAME      = UniXNUPkg
+  PACKAGE_GUID      = E2C7EB96-33AF-4BCD-BA70-26A6BAB3719D
+  PACKAGE_VERSION   = 0.1
+
+[Includes]
+  Include
+
+[Guids]
+  gUniXNUPkgTokenSpaceGuid = { 0x13c7e6d7, 0x043c, 0x475b, { 0xba, 0x77, 0x0e, 0x79, 0xd5, 0xad, 0x88, 0x98 } }
+  gUniXNUVariableGuid      = { 0xf50548ac, 0xb469, 0x47c6, { 0x89, 0xea, 0xc1, 0x73, 0x8b, 0x81, 0x21, 0x65 } }
+
+[Protocols]
+  ## Loader protocol for Darwin/XNU payloads implemented by DarwinBoot.
+  gUniXNULoaderProtocolGuid = { 0x0f0a492e, 0x5a6a, 0x49f6, { 0xa1, 0xbf, 0x74, 0x3c, 0x87, 0xab, 0x1c, 0xfe } }

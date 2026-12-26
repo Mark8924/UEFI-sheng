@@ -217,18 +217,13 @@ PlatformInitialize (VOID)
   }
   CONST UINT16 SkipStreams[] = {
     0x1C00, 0x1C01, 0x1C03, 0x1C04, 0x2801, 0x2C01, /* MDSS/MDP Display */
-    0x0060                                          /* UFS Storage */
+    0x0060                                          /* UFS Storage (detached pre-EBS on macOS path) */
   };
   ArmSmmuDetach (SkipStreams, ARRAY_SIZE (SkipStreams));
 
-  CONST UINT16 BypassStreams[] = {
-    0x0040,                                         /* USB0 DWC3 */
-    0x00A3, 0x00B6, 0x0423, 0x0436                  /* QUP1 & QUP2 DMA */
-    /* NOTE: ADSP SIDs 0x1001/0x1061 intentionally left free for WinQcomAudio stage-1 mapping */
-  };
-  ShengConfigureSmmuBypassEx (BypassStreams, ARRAY_SIZE (BypassStreams), 0U, 0U);
-
-  /* PCIe0 RC + WCN7850 (SIDs 0x1400, 0x1401) Stage-1 Identity SMMU CB68 is configured in ShengPcie0Dxe
-   * using a dynamically allocated EfiRuntimeServicesData L1 page table (works across 8/12/16 GB SKUs). */
+  /* Windows-only SMMU routes (USB0 0x0040, QUP1/QUP2 0x00A3/0x00B6/0x0423/0x0436,
+   * PCIe0 0x1400/0x1401) are deferred to SHENG_WINDOWS_PREP_PROTOCOL->PrepareForWindows()
+   * inside ShengPcie0Dxe so selecting macOS 27.3 leaves apps_smmu 100% clean. */
+  (VOID)ShengConfigureSmmuBypassEx;
   (VOID)ShengConfigureSmmuS1Identity;
 }
