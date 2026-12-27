@@ -752,5 +752,42 @@ main (int argc, char **argv)
     free (Pre);
     printf ("[PASS] SharkyMenuUpdateHairline() pixel-exact & zero out-of-rect writes\n");
   }
+
+  /* Verify HarmonyOS 7 config keys (harmonyos_label=, once=) and classic 6-card layout */
+  {
+    SHARKY_BOOT_CFG Cfg;
+    SharkyInitBootCfg (&Cfg);
+    const char *CfgTxt =
+      "timeout = 5\n"
+      "default = Windows 11\n"
+      "windows_label = Windows 11\n"
+      "macos_label = macOS 27.3\n"
+      "harmonyos_label = HarmonyOS 7\n"
+      "slot_a_label = PixelOS 17\n"
+      "slot_b_label = Debian 14\n"
+      "fastboot_label = Fastboot\n"
+      "once = harmonyos\n";
+    SharkyParseBootCfg (CfgTxt, strlen (CfgTxt), &Cfg);
+    assert (strcmp (Cfg.HarmonyOsLabel, "HarmonyOS 7") == 0);
+    assert (strcmp (Cfg.OnceMatch, "harmonyos") == 0);
+
+    static const char *const SixLabels[6] = {
+      "Windows 11", "macOS 27.3", "HarmonyOS 7", "PixelOS 17", "Debian 14", "Fastboot"
+    };
+    const uint32_t W6 = 1524u, H6 = 1016u;
+    uint32_t *Buf6 = (uint32_t *)calloc ((size_t)W6 * (size_t)H6, sizeof (uint32_t));
+    assert (Buf6 != NULL);
+    SHARKY_FB Fb6 = { Buf6, W6, H6, W6, SharkyPixelBgrx };
+    SHARKY_MENU_LAYOUT L6;
+    SharkyMenuRenderDynamic (&Fb6, 6u, SixLabels, 2u, 600u, &L6);
+    assert (L6.ItemCount == 6u);
+    assert (L6.CardRect[0].Y > L6.TitleRect.Y + L6.TitleRect.H);
+    assert (L6.CardRect[5].Y + L6.CardRect[5].H <= (int32_t)H6);
+    for (uint32_t i = 0u; i < 5u; i++) {
+      assert (L6.CardRect[i].Y + L6.CardRect[i].H < L6.CardRect[i + 1u].Y);
+    }
+    free (Buf6);
+    printf ("[PASS] Classic 6-card layout + harmonyos_label/once= config parsing\n");
+  }
   return 0;
 }

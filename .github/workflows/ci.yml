@@ -412,6 +412,7 @@ jobs:
           shutil.copy2("winuefi/Include/SharkyBootMenu.h", pbm_dir / "SharkyBootMenu.h")
           shutil.copy2("winuefi/Include/SharkyBootConfig.h", pbm_dir / "SharkyBootConfig.h")
           shutil.copy2("winuefi/Include/SharkySlotCore.h", pbm_dir / "SharkySlotCore.h")
+          shutil.copy2("winuefi/Include/SharkyLinuxBoot.h", pbm_dir / "SharkyLinuxBoot.h")
           ctxt = pbm_c.read_text().replace("\r\n", "\n")
           helper = "/* SHENG_AB_START */\n" + Path("winuefi/Include/ShengAutoBoot.c").read_text() + "\n/* SHENG_AB_END */"
           if "/* SHENG_AB_START */" in ctxt:
