@@ -55,6 +55,7 @@
 #define SHARKY_COL_ACCENT_WIN   0x4EA8FFu
 #define SHARKY_COL_ACCENT_MAC   0xE4E6EAu
 #define SHARKY_COL_ACCENT_HYP   0xFF6A20u
+#define SHARKY_COL_ACCENT_HMOS  0x2B7BFFu
 #define SHARKY_COL_ACCENT_LNX   0x38D490u
 #define SHARKY_COL_ACCENT_FB    0xDCDFE4u
 #define SHARKY_COL_ACCENT_DEF   0xDCDFE4u
@@ -79,8 +80,9 @@ typedef enum {
   SharkyIconLinux    = 3,
   SharkyIconFastboot = 4,
   SharkyIconDefault  = 5,
-  SharkyIconPower    = 6,
-  SharkyIconMacOs    = 7
+  SharkyIconPower     = 6,
+  SharkyIconMacOs     = 7,
+  SharkyIconHarmonyOs = 8
 } SHARKY_ICON_KIND;
 
 typedef enum {
@@ -1307,8 +1309,9 @@ SharkyDefaultAccentForIcon (SHARKY_ICON_KIND Icon)
   switch (Icon) {
     case SharkyIconWindows:  return SHARKY_COL_ACCENT_WIN;
     case SharkyIconMacOs:    return SHARKY_COL_ACCENT_MAC;
-    case SharkyIconHyperOs:  return SHARKY_COL_ACCENT_HYP;
-    case SharkyIconLinux:    return SHARKY_COL_ACCENT_LNX;
+    case SharkyIconHyperOs:    return SHARKY_COL_ACCENT_HYP;
+    case SharkyIconHarmonyOs:  return SHARKY_COL_ACCENT_HMOS;
+    case SharkyIconLinux:      return SHARKY_COL_ACCENT_LNX;
     case SharkyIconFastboot: return SHARKY_COL_ACCENT_FB;
     case SharkyIconDefault:  return SHARKY_COL_ACCENT_DEF;
     case SharkyIconPower:    return SHARKY_COL_ACCENT_PWR;
@@ -1740,6 +1743,51 @@ SharkyDrawVectorIcon (
     sharky_i32 MidX = Ix0 + (LeftSpan - St) / 2;
     SharkyDrawRoundedBox (Fb, MidX, Iy0 + (InH * 36) / 100, St, InH - (InH * 36) / 100, BarR, 0, Fg, 0, 0u);
     SharkyDrawRoundedBox (Fb, Ix0 + InW - St, Iy0, St, InH, BarR, 0, Fg, 0, 0u);
+    return;
+  }
+
+  if (Icon == SharkyIconHarmonyOs) {
+    /* Deep HarmonyOS blue squircle with luminous white ring (O) and bottom bar */
+    sharky_i32 SqW = Size;
+    sharky_i32 SqX = Cx - SqW / 2;
+    sharky_i32 SqY = Cy - SqW / 2;
+    sharky_i32 SqRad = (SqW * 256 * 29) / 100;
+    sharky_u32 SqCol = IsSelected ? 0x0A59F7u : 0x084AD4u;
+    SharkyDrawRoundedBox (Fb, SqX, SqY, SqW, SqW, SqRad, 0, SqCol, 0, 0u);
+
+    sharky_i64 Rcx256 = ((sharky_i64)Cx << 8) + 128;
+    sharky_i64 Rcy256 = ((sharky_i64)(Cy - (Size * 6) / 100) << 8) + 128;
+    sharky_i64 RingR256 = ((sharky_i64)Size * 256 * 25) / 100;
+    sharky_i64 RingHalfW256 = ((sharky_i64)Size * 256 * 52) / 1000;
+    if (RingHalfW256 < 256) { RingHalfW256 = 256; }
+    sharky_i32 Pad = (Size * 36) / 100 + 3;
+    sharky_i32 Rx0 = Cx - Pad, Ry0 = (Cy - (Size * 6) / 100) - Pad;
+    sharky_i32 Rx1 = Cx + Pad, Ry1 = (Cy - (Size * 6) / 100) + Pad;
+    if (Rx0 < 0) { Rx0 = 0; }
+    if (Ry0 < 0) { Ry0 = 0; }
+    if (Rx1 > (sharky_i32)Fb->Width)  { Rx1 = (sharky_i32)Fb->Width; }
+    if (Ry1 > (sharky_i32)Fb->Height) { Ry1 = (sharky_i32)Fb->Height; }
+    for (sharky_i32 Py = Ry0; Py < Ry1; Py++) {
+      sharky_u32 *Row = Fb->Pixels + (sharky_usize)Py * (sharky_usize)Fb->Stride;
+      sharky_i64 Dy = ((sharky_i64)Py << 8) + 128 - Rcy256;
+      for (sharky_i32 Px = Rx0; Px < Rx1; Px++) {
+        sharky_i64 Dx = ((sharky_i64)Px << 8) + 128 - Rcx256;
+        sharky_i64 Len = (sharky_i64)SharkyISqrt64 ((sharky_u64)(Dx * Dx) + (sharky_u64)(Dy * Dy));
+        sharky_i64 RingD = Len - RingR256;
+        if (RingD < 0) { RingD = -RingD; }
+        sharky_i32 Cov = SharkyClampCov255 (RingD - RingHalfW256);
+        if (Cov > 0) {
+          Row[Px] = SharkyBlendRgb (Fb->Format, Row[Px], 0xFFFFFFu, (sharky_u32)Cov);
+        }
+      }
+    }
+
+    sharky_i32 BarW = (Size * 34) / 100;
+    sharky_i32 BarH = (Size * 7) / 100;
+    if (BarH < 2) { BarH = 2; }
+    sharky_i32 BarX = Cx - BarW / 2;
+    sharky_i32 BarY = Cy + (Size * 26) / 100;
+    SharkyDrawRoundedBox (Fb, BarX, BarY, BarW, BarH, (BarH * 128), 0, 0xDCEAFFu, 0, 0u);
     return;
   }
 

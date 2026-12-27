@@ -60,6 +60,7 @@ typedef struct {
   char                    WindowsLabel[SHARKY_CFG_LABEL_CAP];
   char                    MacOsLabel[SHARKY_CFG_LABEL_CAP];
   char                    AndroidLabel[SHARKY_CFG_LABEL_CAP];
+  char                    HarmonyOsLabel[SHARKY_CFG_LABEL_CAP];
   char                    SlotALabel[SHARKY_CFG_LABEL_CAP];
   char                    SlotBLabel[SHARKY_CFG_LABEL_CAP];
   char                    FastbootLabel[SHARKY_CFG_LABEL_CAP];
@@ -363,6 +364,7 @@ SharkyInitBootCfg (SHARKY_BOOT_CFG *Cfg)
   Cfg->WindowsLabel[0] = '\0';
   Cfg->MacOsLabel[0] = '\0';
   Cfg->AndroidLabel[0] = '\0';
+  Cfg->HarmonyOsLabel[0] = '\0';
   Cfg->SlotALabel[0] = '\0';
   Cfg->SlotBLabel[0] = '\0';
   Cfg->FastbootLabel[0] = '\0';
@@ -436,6 +438,8 @@ SharkyParseBootCfg (const char *Data, sharky_usize Len, SHARKY_BOOT_CFG *Cfg)
       SharkyStrCopy (Cfg->MacOsLabel, sizeof (Cfg->MacOsLabel), Val);
     } else if (SharkyStrCaseEq (Key, "android_label") || SharkyStrCaseEq (Key, "hyperos_label")) {
       SharkyStrCopy (Cfg->AndroidLabel, sizeof (Cfg->AndroidLabel), Val);
+    } else if (SharkyStrCaseEq (Key, "harmonyos_label") || SharkyStrCaseEq (Key, "hmos_label")) {
+      SharkyStrCopy (Cfg->HarmonyOsLabel, sizeof (Cfg->HarmonyOsLabel), Val);
     } else if (SharkyStrCaseEq (Key, "slot_a_label")) {
       SharkyStrCopy (Cfg->SlotALabel, sizeof (Cfg->SlotALabel), Val);
     } else if (SharkyStrCaseEq (Key, "slot_b_label")) {
@@ -542,6 +546,11 @@ SharkyFormatBootCfg (const SHARKY_BOOT_CFG *Cfg, char *Out, sharky_usize Cap)
   if (Cfg->AndroidLabel[0] != '\0') {
     SharkyAppendStr (Out, Cap, &Pos, "android_label=");
     SharkyAppendStr (Out, Cap, &Pos, Cfg->AndroidLabel);
+    SharkyAppendStr (Out, Cap, &Pos, "\n");
+  }
+  if (Cfg->HarmonyOsLabel[0] != '\0') {
+    SharkyAppendStr (Out, Cap, &Pos, "harmonyos_label=");
+    SharkyAppendStr (Out, Cap, &Pos, Cfg->HarmonyOsLabel);
     SharkyAppendStr (Out, Cap, &Pos, "\n");
   }
   if (Cfg->SlotALabel[0] != '\0') {

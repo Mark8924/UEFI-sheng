@@ -22,6 +22,7 @@
 #include "SharkyBootMenu.h"
 #include "SharkyBootConfig.h"
 #include "SharkySlotCore.h"
+#include "SharkyLinuxBoot.h"
 #include "ShengWn8030Kbd.h"
 
 /* 4-arg ARM SMCCC 1.1 SMC helper for Qualcomm SCM (SDI disable + TCSR dload clear) */
@@ -993,6 +994,7 @@ typedef struct {
   UINT64  Win11Bytes;
   UINT64  MacOsBytes;
   UINT64  LinuxBytes;
+  UINT64  HmosBytes;
   UINT64  UserdataBytes;
   BOOLEAN MacOsHasRoot;
   BOOLEAN UserdataHasMacOsRoot;
@@ -1108,6 +1110,8 @@ ShengDetectHwTelemetry (OUT SHENG_HW_TELEMETRY *Out)
                 }
               } else if (ShengGptNameEqAscii (E + 56U, "linux")) {
                 Out->LinuxBytes = Bytes;
+              } else if (ShengGptNameEqAscii (E + 56U, "hmos_data")) {
+                Out->HmosBytes = Bytes;
               } else if (ShengGptNameEqAscii (E + 56U, "userdata")) {
                 Out->UserdataBytes = Bytes;
                 /* Probe first 4K sector of userdata for UniXNU macOS root manifest ("SHNGROOT") */
@@ -1342,7 +1346,8 @@ typedef enum {
   SharkyActionFastboot      = 2,
   SharkyActionToggleDefault = 3,
   SharkyActionPowerOff      = 4,
-  SharkyActionMacOs         = 5
+  SharkyActionMacOs         = 5,
+  SharkyActionHarmonyOs     = 6
 } SHARKY_ENTRY_ACTION;
 
 typedef struct {
@@ -2275,6 +2280,420 @@ Fail:
   gBS->Stall (15000000);
 }
 
+STATIC inline UINT32
+ShengLinMmioRead32 (IN UINTN Addr)
+{
+  UINT32 Val = *(volatile UINT32 *)Addr;
+  __asm__ volatile ("dsb sy" ::: "memory");
+  return Val;
+}
+
+STATIC inline VOID
+ShengLinMmioWrite32 (IN UINTN Addr, IN UINT32 Val)
+{
+  __asm__ volatile ("dsb sy" ::: "memory");
+  *(volatile UINT32 *)Addr = Val;
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/* Pre-ExitBootServices SM8550/sheng handoff for direct ARM64 Linux / HarmonyOS boot
+ * (matches DarwinShengPreEbsHandoff in DarwinBoot.c 1:1):
+ *   1. Drain and stop UFSHCI transfer/task rings while keeping HCE=1 so the
+ *      UniPro/M-PHY link stays alive for Linux ufshcd.
+ *   2. Detach UFS stream ID 0x0060 from apps_smmu while strictly preserving
+ *      MDSS display streams so Linux claims UFS SMMU cleanly with zero conflict. */
+STATIC VOID
+ShengLinuxPreEbsHandoff (VOID)
+{
+  CONST UINTN UfsBase  = 0x01D84000ULL;
+  CONST UINTN SmmuBase = 0x15000000ULL;
+  UINT32      Hce;
+  UINT32      Wait;
+  UINT32      Is;
+  UINT32      Idr0;
+  UINT32      Idr1;
+  UINT32      SmrCount;
+  UINT32      Banks;
+  UINT32      Detached = 0U;
+
+  Hce = ShengLinMmioRead32 (UfsBase + 0x34U);
+  if ((Hce & 1U) != 0U) {
+    for (Wait = 0U; Wait < 500U; Wait++) {
+      if ((ShengLinMmioRead32 (UfsBase + 0x58U) == 0U) &&
+          (ShengLinMmioRead32 (UfsBase + 0x78U) == 0U)) {
+        break;
+      }
+      gBS->Stall (100);
+    }
+    ShengLinMmioWrite32 (UfsBase + 0x24U, 0U); /* IE = 0 */
+    ShengLinMmioWrite32 (UfsBase + 0x60U, 0U); /* UTRLRSR = 0 */
+    ShengLinMmioWrite32 (UfsBase + 0x80U, 0U); /* UTMRLRSR = 0 */
+    for (Wait = 0U; Wait < 200U; Wait++) {
+      if (((ShengLinMmioRead32 (UfsBase + 0x60U) & 1U) == 0U) &&
+          ((ShengLinMmioRead32 (UfsBase + 0x80U) & 1U) == 0U)) {
+        break;
+      }
+      gBS->Stall (50);
+    }
+    Is = ShengLinMmioRead32 (UfsBase + 0x20U);
+    if (Is != 0U) {
+      ShengLinMmioWrite32 (UfsBase + 0x20U, Is);
+    }
+  }
+
+  Idr0 = ShengLinMmioRead32 (SmmuBase + 0x20U);
+  Idr1 = ShengLinMmioRead32 (SmmuBase + 0x24U);
+  SmrCount = Idr0 & 0xFFU;
+  Banks = Idr1 & 0xFFU;
+  if (((Idr0 & (1U << 30)) != 0U) && (SmrCount > 0U) && (SmrCount <= 128U) && (Banks > 0U) && (Banks <= 128U)) {
+    STATIC CONST UINT16 MdpStreams[] = { 0x1C00U, 0x1C01U, 0x1C03U, 0x1C04U, 0x2801U, 0x2C01U };
+    for (UINT32 Index = 0U; Index < SmrCount; Index++) {
+      UINT32 Smr = ShengLinMmioRead32 (SmmuBase + 0x800U + 4U * Index);
+      if ((Smr & 0x80000000U) == 0U) { continue; }
+      UINT32 Mask = (Smr >> 16) & 0x7FFFU;
+      UINT32 Id   = Smr & 0x7FFFU;
+      if (((Id ^ 0x0060U) & ~Mask) != 0U) { continue; }
+
+      BOOLEAN HitsMdp = FALSE;
+      for (UINTN M = 0U; M < sizeof (MdpStreams) / sizeof (MdpStreams[0]); M++) {
+        if (((Id ^ MdpStreams[M]) & ~Mask) == 0U) {
+          HitsMdp = TRUE;
+          break;
+        }
+      }
+      if (HitsMdp) { continue; }
+
+      ShengLinMmioWrite32 (SmmuBase + 0xC00U + 4U * Index, 0x00020000U); /* S2CR = FAULT */
+      ShengLinMmioWrite32 (SmmuBase + 0x800U + 4U * Index, 0U);          /* SMR = invalid */
+      Detached++;
+    }
+    if (Detached > 0U) {
+      ShengLinMmioWrite32 (SmmuBase + 0x68U, 0U); /* TLBIALLNSNH */
+      ShengLinMmioWrite32 (SmmuBase + 0x70U, 0U); /* TLBGSYNC */
+      for (Wait = 0U; Wait < 100000U; Wait++) {
+        if ((ShengLinMmioRead32 (SmmuBase + 0x74U) & 1U) == 0U) { break; }
+      }
+    }
+  }
+
+  DEBUG ((DEBUG_ERROR, "[HMOS] pre-EBS handoff hce=0x%x ufs_smmu_detached=%u\n", Hce, Detached));
+}
+
+/* Disable interrupts, I-cache/D-cache/MMU, invalidate TLB, and branch to ARM64 Linux Image
+ * with x0=FdtPa, x1=x2=x3=0 (standard Linux ARM64 boot protocol). */
+STATIC VOID __attribute__((noinline, noreturn))
+ShengEnterArm64Linux (
+  IN UINT64 FdtPa,
+  IN UINT64 KernelEntryPa
+  )
+{
+  register UINT64 R0 __asm__("x0") = FdtPa;
+  register UINT64 R4 __asm__("x4") = KernelEntryPa;
+  __asm__ volatile (
+    "msr daifset, #15\n\t"
+    "dsb sy\n\t"
+    "ic iallu\n\t"
+    "dsb sy\n\t"
+    "isb\n\t"
+    "mrs x5, sctlr_el1\n\t"
+    "bic x5, x5, #1\n\t"
+    "bic x5, x5, #4\n\t"
+    "bic x5, x5, #0x1000\n\t"
+    "msr sctlr_el1, x5\n\t"
+    "isb\n\t"
+    "tlbi vmalle1\n\t"
+    "dsb sy\n\t"
+    "isb\n\t"
+    "mov x1, xzr\n\t"
+    "mov x2, xzr\n\t"
+    "mov x3, xzr\n\t"
+    "br  x4\n\t"
+    :
+    : "r"(R0), "r"(R4)
+    : "x1", "x2", "x3", "x5", "memory"
+    );
+  for (;;) {}
+}
+
+STATIC EFI_STATUS
+ShengAllocLowAligned2Mb (
+  IN  UINTN                 Size,
+  OUT EFI_PHYSICAL_ADDRESS *OutRawAddr,
+  OUT UINTN                *OutRawPages,
+  OUT UINT64               *OutAlignedBase
+  )
+{
+  if (Size == 0 || OutRawAddr == NULL || OutRawPages == NULL || OutAlignedBase == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  UINTN TotalBytes = Size + (UINTN)SHARKY_ARM64_ALIGN_2MB;
+  UINTN Pages = EFI_SIZE_TO_PAGES (TotalBytes);
+  EFI_PHYSICAL_ADDRESS Raw = 0xFFFFFFFFULL;
+  EFI_STATUS St = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, Pages, &Raw);
+  if (EFI_ERROR (St)) {
+    St = gBS->AllocatePages (AllocateAnyPages, EfiLoaderData, Pages, &Raw);
+    if (EFI_ERROR (St)) {
+      return St;
+    }
+  }
+  UINT64 Aligned = ((UINT64)Raw + (SHARKY_ARM64_ALIGN_2MB - 1ULL)) & ~(SHARKY_ARM64_ALIGN_2MB - 1ULL);
+  *OutRawAddr     = Raw;
+  *OutRawPages    = Pages;
+  *OutAlignedBase = Aligned;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS
+ShengReadFileHandleSize (
+  IN  EFI_FILE_PROTOCOL *Root,
+  IN  CONST CHAR16      *Path,
+  IN  UINTN              MaxBytes,
+  OUT EFI_FILE_PROTOCOL **OutFile,
+  OUT UINTN             *OutSize
+  )
+{
+  *OutFile = NULL;
+  *OutSize = 0;
+  EFI_FILE_PROTOCOL *File = NULL;
+  EFI_STATUS St = Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
+  if (EFI_ERROR (St) || File == NULL) {
+    return EFI_ERROR (St) ? St : EFI_NOT_FOUND;
+  }
+  UINTN InfoSz = 0;
+  St = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSz, NULL);
+  if (St != EFI_BUFFER_TOO_SMALL || InfoSz == 0) {
+    File->Close (File);
+    return EFI_LOAD_ERROR;
+  }
+  EFI_FILE_INFO *Info = AllocatePool (InfoSz);
+  if (Info == NULL) {
+    File->Close (File);
+    return EFI_OUT_OF_RESOURCES;
+  }
+  St = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSz, Info);
+  if (EFI_ERROR (St) || (Info->Attribute & EFI_FILE_DIRECTORY) != 0 ||
+      Info->FileSize == 0 || Info->FileSize > MaxBytes) {
+    FreePool (Info);
+    File->Close (File);
+    return EFI_BAD_BUFFER_SIZE;
+  }
+  *OutFile = File;
+  *OutSize = (UINTN)Info->FileSize;
+  FreePool (Info);
+  return EFI_SUCCESS;
+}
+
+/* Direct pure Slot-A boot of HarmonyOS 7 (GKI 5.15.178 ARM64 Image + initrd.img + hmos.dtb)
+ * from ESP \EFI\HarmonyOS\, leaving Slot B completely free for Debian 14!
+ *   - NEVER invokes ShengWindowsPrep
+ *   - NEVER signals ReadyToBoot (KEP stays dormant) */
+STATIC VOID
+ShengBootHarmonyOs (
+  IN EFI_HANDLE FsHandle,
+  IN UINT32     FsIndex,
+  IN UINTN      UfsCount,
+  IN UINTN      BlkCount
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs          = NULL;
+  EFI_FILE_PROTOCOL               *Root        = NULL;
+  EFI_FILE_PROTOCOL               *ImgFile     = NULL;
+  EFI_FILE_PROTOCOL               *DtbFile     = NULL;
+  EFI_FILE_PROTOCOL               *RdFile      = NULL;
+  EFI_PHYSICAL_ADDRESS             KernRaw     = 0;
+  UINTN                            KernPages   = 0;
+  UINT64                           KernBase    = 0;
+  UINT64                           KernAllocSz = 0;
+  UINT64                           KernEntry   = 0;
+  EFI_PHYSICAL_ADDRESS             FdtRaw      = 0;
+  UINTN                            FdtPages    = 0;
+  UINT64                           FdtBase     = 0;
+  UINTN                            FdtSz       = 0;
+  EFI_PHYSICAL_ADDRESS             RdRaw       = 0;
+  UINTN                            RdPages     = 0;
+  UINT64                           RdBase      = 0;
+  UINTN                            RdSz        = 0;
+  UINTN                            MapCap      = 64U * 1024U;
+  EFI_MEMORY_DESCRIPTOR           *Map         = NULL;
+
+  ShengRefreshActiveSlotABootAttrs ();
+
+  if (FsHandle == NULL) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Null FsHandle\n"));
+    goto Fail;
+  }
+  Status = gBS->HandleProtocol (FsHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+  if (EFI_ERROR (Status) || Fs == NULL || EFI_ERROR (Fs->OpenVolume (Fs, &Root)) || Root == NULL) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: OpenVolume failed: %r\n", Status));
+    goto Fail;
+  }
+
+  /* 1. Validate & load \EFI\HarmonyOS\Image into 2 MiB-aligned <4 GiB RAM */
+  UINTN ImgSz = 0;
+  Status = ShengReadFileHandleSize (Root, L"\\EFI\\HarmonyOS\\Image", 96U * 1024U * 1024U, &ImgFile, &ImgSz);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Open Image failed: %r\n", Status));
+    goto Fail;
+  }
+  UINT8 HdrBuf[64];
+  UINTN HdrRead = sizeof (HdrBuf);
+  Status = ImgFile->Read (ImgFile, &HdrRead, HdrBuf);
+  SHARKY_ARM64_IMAGE_INFO ImgInfo;
+  if (EFI_ERROR (Status) || HdrRead != sizeof (HdrBuf) ||
+      !SharkyValidateArm64Image (HdrBuf, ImgSz, &ImgInfo)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Invalid ARM64 Image header (sz=%u)\n", (UINT32)ImgSz));
+    goto Fail;
+  }
+  Status = ImgFile->SetPosition (ImgFile, 0);
+  if (EFI_ERROR (Status)) {
+    goto Fail;
+  }
+  UINT64 Needed = ImgInfo.TextOffset + (UINT64)ImgSz;
+  if (Needed > ImgInfo.AllocSize) {
+    ImgInfo.AllocSize = (Needed + (SHARKY_ARM64_ALIGN_2MB - 1ULL)) & ~(SHARKY_ARM64_ALIGN_2MB - 1ULL);
+  }
+  if (ImgInfo.AllocSize > SHARKY_ARM64_MAX_ALLOC_SIZE) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Image AllocSize too large: 0x%lx\n", ImgInfo.AllocSize));
+    goto Fail;
+  }
+  KernAllocSz = ImgInfo.AllocSize;
+  Status = ShengAllocLowAligned2Mb ((UINTN)KernAllocSz, &KernRaw, &KernPages, &KernBase);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate kernel pages failed: %r\n", Status));
+    goto Fail;
+  }
+  ZeroMem ((VOID *)(UINTN)KernBase, (UINTN)KernAllocSz);
+  KernEntry = KernBase + ImgInfo.TextOffset;
+  UINTN ImgActual = ImgSz;
+  Status = ImgFile->Read (ImgFile, &ImgActual, (VOID *)(UINTN)KernEntry);
+  ImgFile->Close (ImgFile);
+  ImgFile = NULL;
+  if (EFI_ERROR (Status) || ImgActual != ImgSz) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Read Image failed: %r (%u/%u)\n", Status, (UINT32)ImgActual, (UINT32)ImgSz));
+    goto Fail;
+  }
+  DEBUG ((DEBUG_ERROR, "[HMOS] Image loaded @ 0x%lx (entry=0x%lx sz=%u alloc=0x%lx)\n",
+          KernBase, KernEntry, (UINT32)ImgSz, KernAllocSz));
+
+  /* 2. Load \EFI\HarmonyOS\hmos.dtb (<= 2 MiB) into 2 MiB-aligned <4 GiB RAM */
+  Status = ShengReadFileHandleSize (Root, L"\\EFI\\HarmonyOS\\hmos.dtb", (UINTN)SHARKY_ARM64_ALIGN_2MB, &DtbFile, &FdtSz);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Open hmos.dtb failed: %r\n", Status));
+    goto Fail;
+  }
+  Status = ShengAllocLowAligned2Mb ((UINTN)SHARKY_ARM64_ALIGN_2MB, &FdtRaw, &FdtPages, &FdtBase);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate DTB pages failed: %r\n", Status));
+    goto Fail;
+  }
+  ZeroMem ((VOID *)(UINTN)FdtBase, (UINTN)SHARKY_ARM64_ALIGN_2MB);
+  UINTN DtbActual = FdtSz;
+  Status = DtbFile->Read (DtbFile, &DtbActual, (VOID *)(UINTN)FdtBase);
+  DtbFile->Close (DtbFile);
+  DtbFile = NULL;
+  sharky_u32 FdtTotal = 0U;
+  if (EFI_ERROR (Status) || DtbActual != FdtSz ||
+      !SharkyCheckFdtHeader ((CONST sharky_u8 *)(UINTN)FdtBase, FdtSz, &FdtTotal)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Invalid hmos.dtb (st=%r sz=%u total=%u)\n", Status, (UINT32)FdtSz, FdtTotal));
+    goto Fail;
+  }
+  DEBUG ((DEBUG_ERROR, "[HMOS] DTB loaded @ 0x%lx (sz=%u total=%u)\n", FdtBase, (UINT32)FdtSz, FdtTotal));
+
+  /* 3. Load \EFI\HarmonyOS\initrd.img (<= 192 MiB) into <4 GiB RAM */
+  Status = ShengReadFileHandleSize (Root, L"\\EFI\\HarmonyOS\\initrd.img", 192U * 1024U * 1024U, &RdFile, &RdSz);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Open initrd.img failed: %r\n", Status));
+    goto Fail;
+  }
+  RdPages = EFI_SIZE_TO_PAGES (RdSz);
+  RdRaw = 0xFFFFFFFFULL;
+  Status = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, RdPages, &RdRaw);
+  if (EFI_ERROR (Status)) {
+    Status = gBS->AllocatePages (AllocateAnyPages, EfiLoaderData, RdPages, &RdRaw);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate initrd pages failed: %r\n", Status));
+      goto Fail;
+    }
+  }
+  RdBase = (UINT64)RdRaw;
+  UINTN RdActual = RdSz;
+  Status = RdFile->Read (RdFile, &RdActual, (VOID *)(UINTN)RdBase);
+  RdFile->Close (RdFile);
+  RdFile = NULL;
+  if (EFI_ERROR (Status) || RdActual != RdSz) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Read initrd.img failed: %r (%u/%u)\n", Status, (UINT32)RdActual, (UINT32)RdSz));
+    goto Fail;
+  }
+  DEBUG ((DEBUG_ERROR, "[HMOS] Initrd loaded @ 0x%lx (sz=%u)\n", RdBase, (UINT32)RdSz));
+
+  /* 4. Patch /chosen/linux,initrd-{start,end} in-place */
+  sharky_u32 PatchMask = SharkyPatchFdtInitrdInPlace (
+                           (sharky_u8 *)(UINTN)FdtBase,
+                           FdtSz,
+                           RdBase,
+                           RdBase + (UINT64)RdSz
+                           );
+  if (PatchMask != 3U) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: FDT initrd patch failed (mask=0x%x)\n", PatchMask));
+    goto Fail;
+  }
+  DEBUG ((DEBUG_ERROR, "[HMOS] Patched FDT initrd=[0x%lx, 0x%lx)\n", RdBase, RdBase + (UINT64)RdSz));
+
+  Map = AllocatePool (MapCap);
+  if (Map == NULL) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Out of memory for MemoryMap\n"));
+    goto Fail;
+  }
+
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+  (VOID)ShengWriteMiscBcb ("bootonce-bootloader");
+#endif
+  ShengFlushLogs (Root, FsIndex, L"\\EFI\\HarmonyOS\\Image", UfsCount, BlkCount);
+  Root->Close (Root);
+  Root = NULL;
+
+  ShengClearScreenToBlack (NULL);
+  ShengLinuxPreEbsHandoff ();
+
+  for (UINTN Attempt = 0U; Attempt < 4U; Attempt++) {
+    UINTN  MapSize = MapCap;
+    UINTN  MapKey  = 0;
+    UINTN  DescSz  = 0;
+    UINT32 DescVer = 0;
+    Status = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSz, &DescVer);
+    if (EFI_ERROR (Status)) {
+      if (Attempt == 0U) { goto Fail; }
+      for (;;) {}
+    }
+    Status = gBS->ExitBootServices (gImageHandle, MapKey);
+    if (!EFI_ERROR (Status)) {
+      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)KernBase, (UINTN)KernAllocSz);
+      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)FdtBase, FdtSz);
+      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)RdBase, RdSz);
+      ShengEnterArm64Linux (FdtBase, KernEntry);
+    }
+    if (Status != EFI_INVALID_PARAMETER) {
+      for (;;) {}
+    }
+  }
+  for (;;) {}
+
+Fail:
+  if (ImgFile != NULL) { ImgFile->Close (ImgFile); }
+  if (DtbFile != NULL) { DtbFile->Close (DtbFile); }
+  if (RdFile != NULL)  { RdFile->Close (RdFile); }
+  if (Root != NULL)    { Root->Close (Root); }
+  if (Map != NULL)     { FreePool (Map); }
+  if (KernRaw != 0)    { gBS->FreePages (KernRaw, KernPages); }
+  if (FdtRaw != 0)     { gBS->FreePages (FdtRaw, FdtPages); }
+  if (RdRaw != 0)      { gBS->FreePages (RdRaw, RdPages); }
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+  ShengBcbReboot ("bootonce-bootloader");
+#endif
+  gBS->Stall (15000000);
+}
+
 STATIC VOID
 ShengTryBootFromAllFs (VOID)
 {
@@ -2335,6 +2754,7 @@ ShengTryBootFromAllFs (VOID)
 
   BOOLEAN HasWin11 = FALSE;
   BOOLEAN HasMacOs = FALSE;
+  BOOLEAN HasHarmonyOs = FALSE;
   BOOLEAN HasWinPe = FALSE;
   BOOLEAN HasOtherEfi = FALSE;
   EFI_HANDLE CfgFsHandle = NULL;
@@ -2524,6 +2944,38 @@ ShengTryBootFromAllFs (VOID)
           }
         }
 
+        if (!HasHarmonyOs && ItemCount < MaxEfiItems &&
+            ShengFileExistsOnRoot (Root, L"\\EFI\\HarmonyOS\\Image") &&
+            ShengFileExistsOnRoot (Root, L"\\EFI\\HarmonyOS\\initrd.img") &&
+            ShengFileExistsOnRoot (Root, L"\\EFI\\HarmonyOS\\hmos.dtb")) {
+          HasHarmonyOs = TRUE;
+          if (CfgFsHandle == NULL) {
+            CfgFsHandle = Handles[I];
+          }
+          SHARKY_MENU_ITEM *HIt = &Items[ItemCount++];
+          ZeroMem (HIt, sizeof (*HIt));
+          HIt->Action   = SharkyActionHarmonyOs;
+          HIt->Icon     = SharkyIconHarmonyOs;
+          HIt->Role     = SharkyRolePrimary;
+          HIt->FsHandle = Handles[I];
+          HIt->FsIndex  = (UINT32)I;
+          SharkyStrCopy (HIt->ConfigKey, sizeof (HIt->ConfigKey), "HarmonyOS");
+          SharkyCopyLabel (HIt->Label, sizeof (HIt->Label),
+                           (Cfg.HarmonyOsLabel[0] != '\0') ? Cfg.HarmonyOsLabel : "HarmonyOS 7");
+          UINT32 HmosGib = ShengBytesToGiBRounded (Hw.HmosBytes);
+          if (HmosGib > 0U) {
+            if (Cfg.Lang == SHARKY_LANG_EN) {
+              AsciiSPrint (HIt->Subtitle, sizeof (HIt->Subtitle), "HarmonyOS Desktop · %u GB", HmosGib);
+            } else {
+              AsciiSPrint (HIt->Subtitle, sizeof (HIt->Subtitle), "鸿蒙桌面系统 · %u GB", HmosGib);
+            }
+          } else {
+            SharkyCopyUtf8 (HIt->Subtitle, sizeof (HIt->Subtitle),
+              (Cfg.Lang == SHARKY_LANG_EN) ? "HarmonyOS Desktop" : "鸿蒙桌面系统");
+          }
+          DEBUG ((DEBUG_ERROR, "[HMOS] Discovered '%a' on FS[%u]\n", HIt->Label, (UINT32)I));
+        }
+
         if (!HasWinPe && ShengFileExistsOnRoot (Root, L"\\EFI\\Boot\\bootaa64.efi")) {
           HasWinPe    = TRUE;
           WinPeHandle = Handles[I];
@@ -2550,7 +3002,8 @@ ShengTryBootFromAllFs (VOID)
               CHAR8 DirName[48];
               ShengUtf16ToAscii (Info->FileName, DirName, sizeof (DirName));
               if (DirName[0] == '.' || SharkyStrCaseEq (DirName, "Microsoft") ||
-                  SharkyStrCaseEq (DirName, "Boot") || SharkyStrCaseEq (DirName, "UniXNU")) {
+                  SharkyStrCaseEq (DirName, "Boot") || SharkyStrCaseEq (DirName, "UniXNU") ||
+                  SharkyStrCaseEq (DirName, "HarmonyOS")) {
                 continue;
               }
               CHAR16 SubPathW[96];
@@ -2758,6 +3211,8 @@ ShengTryBootFromAllFs (VOID)
            (SharkyStrCaseContains (Cfg.DefaultMatch, "debian") || SharkyStrCaseContains (Cfg.DefaultMatch, "linux"))) ||
           (Items[I].Action == SharkyActionMacOs &&
            (SharkyStrCaseContains (Cfg.DefaultMatch, "mac") || SharkyStrCaseContains (Cfg.DefaultMatch, "darwin") || SharkyStrCaseContains (Cfg.DefaultMatch, "xnu"))) ||
+          (Items[I].Action == SharkyActionHarmonyOs &&
+           (SharkyStrCaseContains (Cfg.DefaultMatch, "harmony") || SharkyStrCaseContains (Cfg.DefaultMatch, "hmos"))) ||
           (Items[I].Icon == SharkyIconWindows && SharkyStrCaseContains (Cfg.DefaultMatch, "win"))) {
         DefaultIdx = I;
         break;
@@ -2765,8 +3220,8 @@ ShengTryBootFromAllFs (VOID)
     }
   }
 
-  /* Preserve unattended WinPE staging fast-path when ONLY WinPE is staged (no Win11/macOS/Linux) */
-  BOOLEAN AutoWinPeFast = (!HasWin11 && !HasMacOs && HasWinPe && !HasOtherEfi && ItemCount > 0 && Items[0].Action == SharkyActionEfi);
+  /* Preserve unattended WinPE staging fast-path when ONLY WinPE is staged (no Win11/macOS/HarmonyOS/Linux) */
+  BOOLEAN AutoWinPeFast = (!HasWin11 && !HasMacOs && !HasHarmonyOs && HasWinPe && !HasOtherEfi && ItemCount > 0 && Items[0].Action == SharkyActionEfi);
 
   /* One-shot boot override (once=macos / once=hyperos / once=windows in \sharky-boot.cfg) */
   UINT32 ChosenIdx = DefaultIdx;
@@ -2781,6 +3236,8 @@ ShengTryBootFromAllFs (VOID)
            (SharkyStrCaseContains (Cfg.OnceMatch, "debian") || SharkyStrCaseContains (Cfg.OnceMatch, "linux"))) ||
           (Items[I].Action == SharkyActionMacOs &&
            (SharkyStrCaseContains (Cfg.OnceMatch, "mac") || SharkyStrCaseContains (Cfg.OnceMatch, "darwin") || SharkyStrCaseContains (Cfg.OnceMatch, "xnu"))) ||
+          (Items[I].Action == SharkyActionHarmonyOs &&
+           (SharkyStrCaseContains (Cfg.OnceMatch, "harmony") || SharkyStrCaseContains (Cfg.OnceMatch, "hmos"))) ||
           (Items[I].Icon == SharkyIconWindows && SharkyStrCaseContains (Cfg.OnceMatch, "win")) ||
           (Items[I].Action == SharkyActionFastboot && SharkyStrCaseContains (Cfg.OnceMatch, "fastboot"))) {
         ChosenIdx = I;
@@ -2797,8 +3254,8 @@ ShengTryBootFromAllFs (VOID)
     }
   }
 
-  DEBUG ((DEBUG_ERROR, "[BOOT] 6. Summary: items=%u def=%u win=%u mac=%u and=%u autoPe=%u once=%u\n",
-          ItemCount, DefaultIdx, HasWin11 ? 1U : 0U, HasMacOs ? 1U : 0U,
+  DEBUG ((DEBUG_ERROR, "[BOOT] 6. Summary: items=%u def=%u win=%u mac=%u hmos=%u and=%u autoPe=%u once=%u\n",
+          ItemCount, DefaultIdx, HasWin11 ? 1U : 0U, HasMacOs ? 1U : 0U, HasHarmonyOs ? 1U : 0U,
           HasAndroid ? 1U : 0U, AutoWinPeFast ? 1U : 0U, OnceMatched ? 1U : 0U));
   if (!OnceMatched) {
     ChosenIdx = ShengShowDynamicBootMenu (Items, ItemCount, &DefaultIdx, &Cfg, CfgFsHandle, &Hw, AutoWinPeFast);
@@ -2835,6 +3292,14 @@ ShengTryBootFromAllFs (VOID)
     ShengBootMacOs (Chosen->FsHandle, Chosen->FsIndex, MacOsEntry, UfsCount, BlkCount);
     if (MacOsEntry != NULL) { FreePool (MacOsEntry); }
     if (Handles != NULL) { FreePool (Handles); }
+    return;
+  }
+  if (Chosen->Action == SharkyActionHarmonyOs) {
+    EFI_HANDLE HmosFs = Chosen->FsHandle;
+    UINT32     HmosIdx = Chosen->FsIndex;
+    if (MacOsEntry != NULL) { FreePool (MacOsEntry); }
+    if (Handles != NULL) { FreePool (Handles); }
+    ShengBootHarmonyOs (HmosFs, HmosIdx, UfsCount, BlkCount);
     return;
   }
 
