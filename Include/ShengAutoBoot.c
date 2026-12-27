@@ -2070,6 +2070,9 @@ Fail:
 #endif
   gBS->Stall (15000000);
 }
+
+STATIC VOID
+ShengTryBootFromAllFs (VOID)
 {
   EFI_STATUS  Status;
   UINTN       UfsHandleCount = 0;
