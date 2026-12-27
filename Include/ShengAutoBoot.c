@@ -2379,38 +2379,90 @@ ShengLinuxPreEbsHandoff (VOID)
   DEBUG ((DEBUG_ERROR, "[HMOS] pre-EBS handoff hce=0x%x ufs_smmu_detached=%u\n", Hce, Detached));
 }
 
-/* Disable interrupts, I-cache/D-cache/MMU, invalidate TLB, and branch to ARM64 Linux Image
- * with x0=FdtPa, x1=x2=x3=0 (standard Linux ARM64 boot protocol). */
+STATIC VOID
+ShengPaintDiagSquare (
+  IN UINT64  FbBase,
+  IN UINT32  FbW,
+  IN UINT32  FbH,
+  IN UINT32  FbStride,
+  IN UINT32  Slot,
+  IN UINT32  Bgra,
+  IN BOOLEAN FlushCache
+  )
+{
+  if (FbBase == 0 || FbW < 256U || FbH < 96U || FbStride < FbW || Slot >= 4U) {
+    return;
+  }
+  UINT32 X0 = FbW - 220U + Slot * 48U;
+  UINT32 Y0 = FbH - 64U;
+  volatile UINT32 *Px = (volatile UINT32 *)(UINTN)FbBase;
+  for (UINT32 Y = 0U; Y < 32U; Y++) {
+    volatile UINT32 *Row = Px + (UINTN)(Y0 + Y) * (UINTN)FbStride + (UINTN)X0;
+    for (UINT32 X = 0U; X < 32U; X++) {
+      Row[X] = Bgra;
+    }
+    if (FlushCache) {
+      WriteBackDataCacheRange ((VOID *)(UINTN)Row, 32U * sizeof (UINT32));
+    }
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/* Disable interrupts, arch timers, GICv3 group1 IRQ, I-cache/D-cache/MMU/align check,
+ * invalidate TLB, optionally paint Slot 3 GREEN square directly to uncached VRAM,
+ * and branch to ARM64 Linux Image with x0=FdtPa, x1=x2=x3=0. */
 STATIC VOID __attribute__((noinline, noreturn))
 ShengEnterArm64Linux (
   IN UINT64 FdtPa,
-  IN UINT64 KernelEntryPa
+  IN UINT64 KernelEntryPa,
+  IN UINT64 FbSquareAddr,
+  IN UINT64 FbRowBytes
   )
 {
   register UINT64 R0 __asm__("x0") = FdtPa;
   register UINT64 R4 __asm__("x4") = KernelEntryPa;
+  register UINT64 R6 __asm__("x6") = FbSquareAddr;
+  register UINT64 R7 __asm__("x7") = FbRowBytes;
   __asm__ volatile (
     "msr daifset, #15\n\t"
+    "msr cntp_ctl_el0, xzr\n\t"
+    "msr cntv_ctl_el0, xzr\n\t"
+    "msr S3_0_C12_C12_7, xzr\n\t"
     "dsb sy\n\t"
     "ic iallu\n\t"
     "dsb sy\n\t"
     "isb\n\t"
     "mrs x5, sctlr_el1\n\t"
-    "bic x5, x5, #1\n\t"
-    "bic x5, x5, #4\n\t"
+    "bic x5, x5, #0xF\n\t"
     "bic x5, x5, #0x1000\n\t"
     "msr sctlr_el1, x5\n\t"
     "isb\n\t"
     "tlbi vmalle1\n\t"
     "dsb sy\n\t"
     "isb\n\t"
+    "cbz x6, 3f\n\t"
+    "mov x8, x6\n\t"
+    "mov w11, #0xFF00\n\t"
+    "movk w11, #0xFF00, lsl #16\n\t"
+    "mov x9, #32\n\t"
+    "1:\n\t"
+    "mov x10, #128\n\t"
+    "2:\n\t"
+    "subs x10, x10, #4\n\t"
+    "str w11, [x8, x10]\n\t"
+    "b.ne 2b\n\t"
+    "add x8, x8, x7\n\t"
+    "subs x9, x9, #1\n\t"
+    "b.ne 1b\n\t"
+    "dsb sy\n\t"
+    "3:\n\t"
     "mov x1, xzr\n\t"
     "mov x2, xzr\n\t"
     "mov x3, xzr\n\t"
     "br  x4\n\t"
     :
-    : "r"(R0), "r"(R4)
-    : "x1", "x2", "x3", "x5", "memory"
+    : "r"(R0), "r"(R4), "r"(R6), "r"(R7)
+    : "x1", "x2", "x3", "x5", "x8", "x9", "x10", "x11", "memory"
     );
   for (;;) {}
 }
@@ -2653,31 +2705,79 @@ ShengBootHarmonyOs (
   Root->Close (Root);
   Root = NULL;
 
+  UINT64 FbBase   = 0;
+  UINT32 FbW      = 0;
+  UINT32 FbH      = 0;
+  UINT32 FbStride = 0;
+  {
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = ShengLocateGop ();
+    if (Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL &&
+        Gop->Mode->FrameBufferBase != 0 &&
+        Gop->Mode->Info->PixelFormat != PixelBltOnly) {
+      FbBase   = (UINT64)Gop->Mode->FrameBufferBase;
+      FbW      = Gop->Mode->Info->HorizontalResolution;
+      FbH      = Gop->Mode->Info->VerticalResolution;
+      FbStride = Gop->Mode->Info->PixelsPerScanLine;
+      if (FbStride < FbW) { FbStride = FbW; }
+    }
+  }
+
   ShengClearScreenToBlack (NULL);
   ShengLinuxPreEbsHandoff ();
 
+  {
+    UINT64 CurEl = 0, Sctlr = 0;
+    __asm__ volatile ("mrs %0, CurrentEL" : "=r"(CurEl));
+    __asm__ volatile ("mrs %0, sctlr_el1" : "=r"(Sctlr));
+    DEBUG ((DEBUG_ERROR, "[HMOS] EL=%lu SCTLR=0x%lx K=0x%lx DTB=0x%lx RD=0x%lx\n",
+            CurEl >> 2, Sctlr, KernEntry, FdtBase, RdBase));
+  }
+
+  /* Slot 0: YELLOW = pre-ExitBootServices */
+  ShengPaintDiagSquare (FbBase, FbW, FbH, FbStride, 0U, 0xFFFFFF00U, TRUE);
+
+  UINTN      LastAtt = 0U;
+  EFI_STATUS LastEbs = EFI_ABORTED;
   for (UINTN Attempt = 0U; Attempt < 4U; Attempt++) {
     UINTN  MapSize = MapCap;
     UINTN  MapKey  = 0;
     UINTN  DescSz  = 0;
     UINT32 DescVer = 0;
+    LastAtt = Attempt;
     Status = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSz, &DescVer);
     if (EFI_ERROR (Status)) {
+      LastEbs = Status;
       if (Attempt == 0U) { goto Fail; }
-      for (;;) {}
+      break;
     }
     Status = gBS->ExitBootServices (gImageHandle, MapKey);
+    LastEbs = Status;
     if (!EFI_ERROR (Status)) {
+      /* Slot 1: CYAN = ExitBootServices OK */
+      ShengPaintDiagSquare (FbBase, FbW, FbH, FbStride, 1U, 0xFF00FFFFU, TRUE);
       WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)KernBase, (UINTN)KernAllocSz);
       WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)FdtBase, FdtSz);
       WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)RdBase, RdSz);
-      ShengEnterArm64Linux (FdtBase, KernEntry);
+      /* Slot 2: MAGENTA = cache flushed */
+      ShengPaintDiagSquare (FbBase, FbW, FbH, FbStride, 2U, 0xFFFF00FFU, TRUE);
+      /* Slot 3: GREEN painted inside ShengEnterArm64Linux after MMU off, 1 instr before br x4 */
+      UINT64 GreenAddr = (FbBase != 0 && FbW >= 256U && FbH >= 96U)
+                           ? (FbBase + ((UINT64)(FbH - 64U) * (UINT64)FbStride + (UINT64)(FbW - 220U + 3U * 48U)) * 4ULL)
+                           : 0ULL;
+      ShengEnterArm64Linux (FdtBase, KernEntry, GreenAddr, (UINT64)FbStride * 4ULL);
     }
     if (Status != EFI_INVALID_PARAMETER) {
-      for (;;) {}
+      break;
     }
   }
-  for (;;) {}
+  /* Slot 1: RED = ExitBootServices / GetMemoryMap failed */
+  ShengPaintDiagSquare (FbBase, FbW, FbH, FbStride, 1U, 0xFFFF0000U, TRUE);
+  DEBUG ((DEBUG_ERROR, "[HMOS] EBS FAIL att=%u st=%r\n", (UINT32)LastAtt, LastEbs));
+#if defined(SHENG_FASTBOOT_TEST_BUILD)
+  ShengBcbReboot ("bootonce-bootloader");
+#endif
+  gBS->Stall (15000000);
+  return;
 
 Fail:
   if (ImgFile != NULL) { ImgFile->Close (ImgFile); }
