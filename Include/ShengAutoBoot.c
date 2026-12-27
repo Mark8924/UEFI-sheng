@@ -9,6 +9,8 @@
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/GraphicsOutput.h>
+#include <Protocol/LoadFile2.h>
+#include <Protocol/LoadedImage.h>
 #include <Protocol/ScsiPassThruExt.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/SimpleTextIn.h>
@@ -2379,6 +2381,8 @@ ShengLinuxPreEbsHandoff (VOID)
   DEBUG ((DEBUG_ERROR, "[HMOS] pre-EBS handoff hce=0x%x ufs_smmu_detached=%u\n", Hce, Detached));
 }
 
+#if 0
+/* Legacy manual ARM64 handoff helpers retained for reference while using CONFIG_EFI_STUB. */
 STATIC VOID
 ShengPaintDiagSquare (
   IN UINT64  FbBase,
@@ -2494,6 +2498,66 @@ ShengAllocLowAligned2Mb (
   *OutAlignedBase = Aligned;
   return EFI_SUCCESS;
 }
+#endif
+
+STATIC CONST EFI_GUID mHmosFdtTableGuid = {
+  0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 }
+};
+STATIC CONST EFI_GUID mHmosLoadFile2Guid = {
+  0x4006c0c1, 0xfcb3, 0x403e, { 0x99, 0x6d, 0x4a, 0x6c, 0x87, 0x24, 0xe0, 0x6d }
+};
+STATIC CONST EFI_GUID mHmosDevicePathGuid = {
+  0x09576e91, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b }
+};
+
+#pragma pack(1)
+typedef struct {
+  VENDOR_DEVICE_PATH       Vendor;
+  EFI_DEVICE_PATH_PROTOCOL End;
+} SHENG_INITRD_DEVICE_PATH;
+#pragma pack()
+
+STATIC SHENG_INITRD_DEVICE_PATH mHmosInitrdDp = {
+  {
+    { MEDIA_DEVICE_PATH, MEDIA_VENDOR_DP, { sizeof (VENDOR_DEVICE_PATH), 0 } },
+    /* LINUX_EFI_INITRD_MEDIA_GUID */
+    { 0x5568e427, 0x68fc, 0x4f3d, { 0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68 } }
+  },
+  { END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { sizeof (EFI_DEVICE_PATH_PROTOCOL), 0 } }
+};
+
+STATIC VOID  *mHmosInitrdBuf  = NULL;
+STATIC UINTN  mHmosInitrdSize = 0;
+
+STATIC EFI_STATUS EFIAPI
+ShengHmosInitrdLoadFile (
+  IN     EFI_LOAD_FILE2_PROTOCOL  *This,
+  IN     EFI_DEVICE_PATH_PROTOCOL *FilePath,
+  IN     BOOLEAN                   BootPolicy,
+  IN OUT UINTN                    *BufferSize,
+  IN     VOID                     *Buffer OPTIONAL
+  )
+{
+  (VOID)This;
+  (VOID)FilePath;
+  if (BootPolicy) {
+    return EFI_UNSUPPORTED;
+  }
+  if (BufferSize == NULL || mHmosInitrdBuf == NULL || mHmosInitrdSize == 0) {
+    return EFI_INVALID_PARAMETER;
+  }
+  if (Buffer == NULL || *BufferSize < mHmosInitrdSize) {
+    *BufferSize = mHmosInitrdSize;
+    return EFI_BUFFER_TOO_SMALL;
+  }
+  CopyMem (Buffer, mHmosInitrdBuf, mHmosInitrdSize);
+  *BufferSize = mHmosInitrdSize;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_LOAD_FILE2_PROTOCOL mHmosInitrdLf2 = {
+  ShengHmosInitrdLoadFile
+};
 
 STATIC EFI_STATUS
 ShengReadFileHandleSize (
@@ -2535,10 +2599,12 @@ ShengReadFileHandleSize (
   return EFI_SUCCESS;
 }
 
-/* Direct pure Slot-A boot of HarmonyOS 7 (GKI 5.15.178 ARM64 Image + initrd.img + hmos.dtb)
+/* Direct pure Slot-A boot of HarmonyOS 7 (GKI 5.15.178 ARM64 PE/COFF CONFIG_EFI_STUB)
  * from ESP \EFI\HarmonyOS\, leaving Slot B completely free for Debian 14!
- *   - NEVER invokes ShengWindowsPrep
- *   - NEVER signals ReadyToBoot (KEP stays dormant) */
+ *   - Buffers Image, hmos.dtb, and initrd.img into RAM before closing ESP
+ *   - Exposes DTB via gFdtTableGuid and initrd via LINUX_EFI_INITRD_MEDIA_GUID LoadFile2
+ *   - Preserves /chosen/bootargs from hmos.dtb (LoadOptions cleared)
+ *   - NEVER invokes ShengWindowsPrep or signals ReadyToBoot */
 STATIC VOID
 ShengBootHarmonyOs (
   IN EFI_HANDLE FsHandle,
@@ -2548,26 +2614,23 @@ ShengBootHarmonyOs (
   )
 {
   EFI_STATUS                       Status;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs          = NULL;
-  EFI_FILE_PROTOCOL               *Root        = NULL;
-  EFI_FILE_PROTOCOL               *ImgFile     = NULL;
-  EFI_FILE_PROTOCOL               *DtbFile     = NULL;
-  EFI_FILE_PROTOCOL               *RdFile      = NULL;
-  EFI_PHYSICAL_ADDRESS             KernRaw     = 0;
-  UINTN                            KernPages   = 0;
-  UINT64                           KernBase    = 0;
-  UINT64                           KernAllocSz = 0;
-  UINT64                           KernEntry   = 0;
-  EFI_PHYSICAL_ADDRESS             FdtRaw      = 0;
-  UINTN                            FdtPages    = 0;
-  UINT64                           FdtBase     = 0;
-  UINTN                            FdtSz       = 0;
-  EFI_PHYSICAL_ADDRESS             RdRaw       = 0;
-  UINTN                            RdPages     = 0;
-  UINT64                           RdBase      = 0;
-  UINTN                            RdSz        = 0;
-  UINTN                            MapCap      = 64U * 1024U;
-  EFI_MEMORY_DESCRIPTOR           *Map         = NULL;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs           = NULL;
+  EFI_FILE_PROTOCOL               *Root         = NULL;
+  EFI_FILE_PROTOCOL               *ImgFile      = NULL;
+  EFI_FILE_PROTOCOL               *DtbFile      = NULL;
+  EFI_FILE_PROTOCOL               *RdFile       = NULL;
+  EFI_PHYSICAL_ADDRESS             ImgRaw       = 0;
+  UINTN                            ImgPages     = 0;
+  UINTN                            ImgSz        = 0;
+  EFI_PHYSICAL_ADDRESS             FdtRaw       = 0;
+  UINTN                            FdtPages     = 0;
+  UINTN                            FdtSz        = 0;
+  EFI_PHYSICAL_ADDRESS             RdRaw        = 0;
+  UINTN                            RdPages      = 0;
+  UINTN                            RdSz         = 0;
+  EFI_HANDLE                       InitrdHandle = NULL;
+  EFI_HANDLE                       ChildHandle  = NULL;
+  EFI_DEVICE_PATH_PROTOCOL        *ImgDp        = NULL;
 
   ShengRefreshActiveSlotABootAttrs ();
 
@@ -2581,122 +2644,78 @@ ShengBootHarmonyOs (
     goto Fail;
   }
 
-  /* 1. Validate & load \EFI\HarmonyOS\Image into 2 MiB-aligned <4 GiB RAM */
-  UINTN ImgSz = 0;
+  /* 1. Read & validate \EFI\HarmonyOS\Image (PE/COFF EFI stub) into RAM */
   Status = ShengReadFileHandleSize (Root, L"\\EFI\\HarmonyOS\\Image", 96U * 1024U * 1024U, &ImgFile, &ImgSz);
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Open Image failed: %r\n", Status));
     goto Fail;
   }
-  UINT8 HdrBuf[64];
-  UINTN HdrRead = sizeof (HdrBuf);
-  Status = ImgFile->Read (ImgFile, &HdrRead, HdrBuf);
-  SHARKY_ARM64_IMAGE_INFO ImgInfo;
-  if (EFI_ERROR (Status) || HdrRead != sizeof (HdrBuf) ||
-      !SharkyValidateArm64Image (HdrBuf, ImgSz, &ImgInfo)) {
-    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Invalid ARM64 Image header (sz=%u)\n", (UINT32)ImgSz));
-    goto Fail;
-  }
-  Status = ImgFile->SetPosition (ImgFile, 0);
+  ImgPages = EFI_SIZE_TO_PAGES (ImgSz);
+  Status = gBS->AllocatePages (AllocateAnyPages, EfiLoaderData, ImgPages, &ImgRaw);
   if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate Image pages failed: %r\n", Status));
     goto Fail;
   }
-  UINT64 Needed = ImgInfo.TextOffset + (UINT64)ImgSz;
-  if (Needed > ImgInfo.AllocSize) {
-    ImgInfo.AllocSize = (Needed + (SHARKY_ARM64_ALIGN_2MB - 1ULL)) & ~(SHARKY_ARM64_ALIGN_2MB - 1ULL);
-  }
-  if (ImgInfo.AllocSize > SHARKY_ARM64_MAX_ALLOC_SIZE) {
-    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Image AllocSize too large: 0x%lx\n", ImgInfo.AllocSize));
-    goto Fail;
-  }
-  KernAllocSz = ImgInfo.AllocSize;
-  Status = ShengAllocLowAligned2Mb ((UINTN)KernAllocSz, &KernRaw, &KernPages, &KernBase);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate kernel pages failed: %r\n", Status));
-    goto Fail;
-  }
-  ZeroMem ((VOID *)(UINTN)KernBase, (UINTN)KernAllocSz);
-  KernEntry = KernBase + ImgInfo.TextOffset;
   UINTN ImgActual = ImgSz;
-  Status = ImgFile->Read (ImgFile, &ImgActual, (VOID *)(UINTN)KernEntry);
+  Status = ImgFile->Read (ImgFile, &ImgActual, (VOID *)(UINTN)ImgRaw);
   ImgFile->Close (ImgFile);
   ImgFile = NULL;
-  if (EFI_ERROR (Status) || ImgActual != ImgSz) {
-    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Read Image failed: %r (%u/%u)\n", Status, (UINT32)ImgActual, (UINT32)ImgSz));
+  SHARKY_ARM64_IMAGE_INFO ImgInfo;
+  if (EFI_ERROR (Status) || ImgActual != ImgSz ||
+      !SharkyValidateArm64Image ((CONST UINT8 *)(UINTN)ImgRaw, ImgSz, &ImgInfo)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Read/validate Image failed: %r (%u/%u)\n", Status, (UINT32)ImgActual, (UINT32)ImgSz));
     goto Fail;
   }
-  DEBUG ((DEBUG_ERROR, "[HMOS] Image loaded @ 0x%lx (entry=0x%lx sz=%u alloc=0x%lx)\n",
-          KernBase, KernEntry, (UINT32)ImgSz, KernAllocSz));
+  DEBUG ((DEBUG_ERROR, "[HMOS] Image buffered @ 0x%lx (sz=%u)\n", (UINT64)ImgRaw, (UINT32)ImgSz));
 
-  /* 2. Load \EFI\HarmonyOS\hmos.dtb (<= 2 MiB) into 2 MiB-aligned <4 GiB RAM */
+  /* 2. Read & validate \EFI\HarmonyOS\hmos.dtb (<= 2 MiB) into RAM */
   Status = ShengReadFileHandleSize (Root, L"\\EFI\\HarmonyOS\\hmos.dtb", (UINTN)SHARKY_ARM64_ALIGN_2MB, &DtbFile, &FdtSz);
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Open hmos.dtb failed: %r\n", Status));
     goto Fail;
   }
-  Status = ShengAllocLowAligned2Mb ((UINTN)SHARKY_ARM64_ALIGN_2MB, &FdtRaw, &FdtPages, &FdtBase);
+  FdtPages = EFI_SIZE_TO_PAGES (FdtSz);
+  Status = gBS->AllocatePages (AllocateAnyPages, EfiACPIReclaimMemory, FdtPages, &FdtRaw);
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate DTB pages failed: %r\n", Status));
-    goto Fail;
+    Status = gBS->AllocatePages (AllocateAnyPages, EfiLoaderData, FdtPages, &FdtRaw);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate DTB pages failed: %r\n", Status));
+      goto Fail;
+    }
   }
-  ZeroMem ((VOID *)(UINTN)FdtBase, (UINTN)SHARKY_ARM64_ALIGN_2MB);
   UINTN DtbActual = FdtSz;
-  Status = DtbFile->Read (DtbFile, &DtbActual, (VOID *)(UINTN)FdtBase);
+  Status = DtbFile->Read (DtbFile, &DtbActual, (VOID *)(UINTN)FdtRaw);
   DtbFile->Close (DtbFile);
   DtbFile = NULL;
   sharky_u32 FdtTotal = 0U;
   if (EFI_ERROR (Status) || DtbActual != FdtSz ||
-      !SharkyCheckFdtHeader ((CONST sharky_u8 *)(UINTN)FdtBase, FdtSz, &FdtTotal)) {
+      !SharkyCheckFdtHeader ((CONST sharky_u8 *)(UINTN)FdtRaw, FdtSz, &FdtTotal)) {
     DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Invalid hmos.dtb (st=%r sz=%u total=%u)\n", Status, (UINT32)FdtSz, FdtTotal));
     goto Fail;
   }
-  DEBUG ((DEBUG_ERROR, "[HMOS] DTB loaded @ 0x%lx (sz=%u total=%u)\n", FdtBase, (UINT32)FdtSz, FdtTotal));
+  DEBUG ((DEBUG_ERROR, "[HMOS] DTB buffered @ 0x%lx (sz=%u total=%u)\n", (UINT64)FdtRaw, (UINT32)FdtSz, FdtTotal));
 
-  /* 3. Load \EFI\HarmonyOS\initrd.img (<= 192 MiB) into <4 GiB RAM */
+  /* 3. Read \EFI\HarmonyOS\initrd.img (<= 192 MiB) into RAM */
   Status = ShengReadFileHandleSize (Root, L"\\EFI\\HarmonyOS\\initrd.img", 192U * 1024U * 1024U, &RdFile, &RdSz);
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Open initrd.img failed: %r\n", Status));
     goto Fail;
   }
   RdPages = EFI_SIZE_TO_PAGES (RdSz);
-  RdRaw = 0xFFFFFFFFULL;
-  Status = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, RdPages, &RdRaw);
+  Status = gBS->AllocatePages (AllocateAnyPages, EfiLoaderData, RdPages, &RdRaw);
   if (EFI_ERROR (Status)) {
-    Status = gBS->AllocatePages (AllocateAnyPages, EfiLoaderData, RdPages, &RdRaw);
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate initrd pages failed: %r\n", Status));
-      goto Fail;
-    }
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Allocate initrd pages failed: %r\n", Status));
+    goto Fail;
   }
-  RdBase = (UINT64)RdRaw;
   UINTN RdActual = RdSz;
-  Status = RdFile->Read (RdFile, &RdActual, (VOID *)(UINTN)RdBase);
+  Status = RdFile->Read (RdFile, &RdActual, (VOID *)(UINTN)RdRaw);
   RdFile->Close (RdFile);
   RdFile = NULL;
   if (EFI_ERROR (Status) || RdActual != RdSz) {
     DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Read initrd.img failed: %r (%u/%u)\n", Status, (UINT32)RdActual, (UINT32)RdSz));
     goto Fail;
   }
-  DEBUG ((DEBUG_ERROR, "[HMOS] Initrd loaded @ 0x%lx (sz=%u)\n", RdBase, (UINT32)RdSz));
-
-  /* 4. Patch /chosen/linux,initrd-{start,end} in-place */
-  sharky_u32 PatchMask = SharkyPatchFdtInitrdInPlace (
-                           (sharky_u8 *)(UINTN)FdtBase,
-                           FdtSz,
-                           RdBase,
-                           RdBase + (UINT64)RdSz
-                           );
-  if (PatchMask != 3U) {
-    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: FDT initrd patch failed (mask=0x%x)\n", PatchMask));
-    goto Fail;
-  }
-  DEBUG ((DEBUG_ERROR, "[HMOS] Patched FDT initrd=[0x%lx, 0x%lx)\n", RdBase, RdBase + (UINT64)RdSz));
-
-  Map = AllocatePool (MapCap);
-  if (Map == NULL) {
-    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Out of memory for MemoryMap\n"));
-    goto Fail;
-  }
+  DEBUG ((DEBUG_ERROR, "[HMOS] Initrd buffered @ 0x%lx (sz=%u)\n", (UINT64)RdRaw, (UINT32)RdSz));
 
 #if defined(SHENG_FASTBOOT_TEST_BUILD)
   (VOID)ShengWriteMiscBcb ("bootonce-bootloader");
@@ -2705,87 +2724,75 @@ ShengBootHarmonyOs (
   Root->Close (Root);
   Root = NULL;
 
-  UINT64 FbBase   = 0;
-  UINT32 FbW      = 0;
-  UINT32 FbH      = 0;
-  UINT32 FbStride = 0;
-  {
-    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = ShengLocateGop ();
-    if (Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL &&
-        Gop->Mode->FrameBufferBase != 0 &&
-        Gop->Mode->Info->PixelFormat != PixelBltOnly) {
-      FbBase   = (UINT64)Gop->Mode->FrameBufferBase;
-      FbW      = Gop->Mode->Info->HorizontalResolution;
-      FbH      = Gop->Mode->Info->VerticalResolution;
-      FbStride = Gop->Mode->Info->PixelsPerScanLine;
-      if (FbStride < FbW) { FbStride = FbW; }
-    }
+  /* 4. Install DTB into EFI Configuration Table & expose initrd via LINUX_EFI_INITRD_MEDIA_GUID */
+  Status = gBS->InstallConfigurationTable ((EFI_GUID *)&mHmosFdtTableGuid, (VOID *)(UINTN)FdtRaw);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: InstallConfigurationTable(FDT) failed: %r\n", Status));
+    goto Fail;
+  }
+  mHmosInitrdBuf  = (VOID *)(UINTN)RdRaw;
+  mHmosInitrdSize = RdSz;
+  Status = gBS->InstallMultipleProtocolInterfaces (
+                  &InitrdHandle,
+                  (EFI_GUID *)&mHmosDevicePathGuid,
+                  &mHmosInitrdDp,
+                  (EFI_GUID *)&mHmosLoadFile2Guid,
+                  &mHmosInitrdLf2,
+                  NULL
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: Install initrd LoadFile2 failed: %r\n", Status));
+    goto Fail;
+  }
+
+  /* 5. Load PE/COFF Linux EFI stub straight from RAM buffer */
+  ImgDp = FileDevicePath (FsHandle, L"\\EFI\\HarmonyOS\\Image");
+  Status = gBS->LoadImage (FALSE, gImageHandle, ImgDp, (VOID *)(UINTN)ImgRaw, ImgSz, &ChildHandle);
+  if (ImgDp != NULL) {
+    FreePool (ImgDp);
+    ImgDp = NULL;
+  }
+  if (EFI_ERROR (Status) || ChildHandle == NULL) {
+    DEBUG ((DEBUG_ERROR, "[HMOS] ERR: LoadImage(EFI_STUB) failed: %r\n", Status));
+    goto Fail;
+  }
+
+  /* Clear LoadOptions so Linux EFI stub uses /chosen/bootargs from hmos.dtb */
+  EFI_LOADED_IMAGE_PROTOCOL *Loaded = NULL;
+  if (!EFI_ERROR (gBS->HandleProtocol (ChildHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded)) &&
+      Loaded != NULL) {
+    Loaded->LoadOptions     = NULL;
+    Loaded->LoadOptionsSize = 0;
   }
 
   ShengClearScreenToBlack (NULL);
+  /* All files are already in RAM; drain UFS rings & detach SID 0x60 before stub calls ExitBootServices. */
   ShengLinuxPreEbsHandoff ();
 
-  {
-    UINT64 CurEl = 0, Sctlr = 0;
-    __asm__ volatile ("mrs %0, CurrentEL" : "=r"(CurEl));
-    __asm__ volatile ("mrs %0, sctlr_el1" : "=r"(Sctlr));
-    DEBUG ((DEBUG_ERROR, "[HMOS] EL=%lu SCTLR=0x%lx K=0x%lx DTB=0x%lx RD=0x%lx\n",
-            CurEl >> 2, Sctlr, KernEntry, FdtBase, RdBase));
-  }
-
-  /* Slot 0: YELLOW = pre-ExitBootServices */
-  ShengPaintDiagSquare (FbBase, FbW, FbH, FbStride, 0U, 0xFFFFFF00U, TRUE);
-
-  UINTN      LastAtt = 0U;
-  EFI_STATUS LastEbs = EFI_ABORTED;
-  for (UINTN Attempt = 0U; Attempt < 4U; Attempt++) {
-    UINTN  MapSize = MapCap;
-    UINTN  MapKey  = 0;
-    UINTN  DescSz  = 0;
-    UINT32 DescVer = 0;
-    LastAtt = Attempt;
-    Status = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSz, &DescVer);
-    if (EFI_ERROR (Status)) {
-      LastEbs = Status;
-      if (Attempt == 0U) { goto Fail; }
-      break;
-    }
-    Status = gBS->ExitBootServices (gImageHandle, MapKey);
-    LastEbs = Status;
-    if (!EFI_ERROR (Status)) {
-      /* Slot 1: CYAN = ExitBootServices OK */
-      ShengPaintDiagSquare (FbBase, FbW, FbH, FbStride, 1U, 0xFF00FFFFU, TRUE);
-      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)KernBase, (UINTN)KernAllocSz);
-      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)FdtBase, FdtSz);
-      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)RdBase, RdSz);
-      /* Slot 2: MAGENTA = cache flushed */
-      ShengPaintDiagSquare (FbBase, FbW, FbH, FbStride, 2U, 0xFFFF00FFU, TRUE);
-      /* Slot 3: GREEN painted inside ShengEnterArm64Linux after MMU off, 1 instr before br x4 */
-      UINT64 GreenAddr = (FbBase != 0 && FbW >= 256U && FbH >= 96U)
-                           ? (FbBase + ((UINT64)(FbH - 64U) * (UINT64)FbStride + (UINT64)(FbW - 220U + 3U * 48U)) * 4ULL)
-                           : 0ULL;
-      ShengEnterArm64Linux (FdtBase, KernEntry, GreenAddr, (UINT64)FbStride * 4ULL);
-    }
-    if (Status != EFI_INVALID_PARAMETER) {
-      break;
-    }
-  }
-  /* Slot 1: RED = ExitBootServices / GetMemoryMap failed */
-  ShengPaintDiagSquare (FbBase, FbW, FbH, FbStride, 1U, 0xFFFF0000U, TRUE);
-  DEBUG ((DEBUG_ERROR, "[HMOS] EBS FAIL att=%u st=%r\n", (UINT32)LastAtt, LastEbs));
-#if defined(SHENG_FASTBOOT_TEST_BUILD)
-  ShengBcbReboot ("bootonce-bootloader");
-#endif
-  gBS->Stall (15000000);
-  return;
+  DEBUG ((DEBUG_ERROR, "[HMOS] EFI_STUB StartImage (img=%u dtb=%u rd=%u)\n",
+          (UINT32)ImgSz, (UINT32)FdtSz, (UINT32)RdSz));
+  Status = gBS->StartImage (ChildHandle, NULL, NULL);
+  DEBUG ((DEBUG_ERROR, "[HMOS] ERR: StartImage returned: %r\n", Status));
 
 Fail:
+  if (InitrdHandle != NULL) {
+    (VOID)gBS->UninstallMultipleProtocolInterfaces (
+                 InitrdHandle,
+                 (EFI_GUID *)&mHmosDevicePathGuid,
+                 &mHmosInitrdDp,
+                 (EFI_GUID *)&mHmosLoadFile2Guid,
+                 &mHmosInitrdLf2,
+                 NULL
+                 );
+  }
+  mHmosInitrdBuf  = NULL;
+  mHmosInitrdSize = 0;
+  if (ImgDp != NULL)   { FreePool (ImgDp); }
   if (ImgFile != NULL) { ImgFile->Close (ImgFile); }
   if (DtbFile != NULL) { DtbFile->Close (DtbFile); }
   if (RdFile != NULL)  { RdFile->Close (RdFile); }
   if (Root != NULL)    { Root->Close (Root); }
-  if (Map != NULL)     { FreePool (Map); }
-  if (KernRaw != 0)    { gBS->FreePages (KernRaw, KernPages); }
+  if (ImgRaw != 0)     { gBS->FreePages (ImgRaw, ImgPages); }
   if (FdtRaw != 0)     { gBS->FreePages (FdtRaw, FdtPages); }
   if (RdRaw != 0)      { gBS->FreePages (RdRaw, RdPages); }
 #if defined(SHENG_FASTBOOT_TEST_BUILD)
