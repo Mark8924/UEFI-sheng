@@ -1678,10 +1678,10 @@ DarwinFdtShengReclaimRanges (
     return 0;
   }
 
-  // Always exclude fixed ADSP DMA buffer (plus board kept guard) and llcc-lpi-region@ff800000.
+  // Always exclude fixed ADSP/Standby/FastRPC DMA buffers (0xd0000000..0xd006ffff) and llcc-lpi-region@ff800000.
   if (ExcludeCount + 2 > (sizeof (Exclude) / sizeof ((Exclude)[0]))) { return 0; }
   Exclude[ExcludeCount].Base = 0xD0000000ULL;
-  Exclude[ExcludeCount].Size = 0x00011000ULL;
+  Exclude[ExcludeCount].Size = 0x00070000ULL;
   ExcludeCount++;
   Exclude[ExcludeCount].Base = 0xFF800000ULL;
   Exclude[ExcludeCount].Size = 0x00600000ULL;

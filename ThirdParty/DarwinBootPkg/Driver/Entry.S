@@ -27,9 +27,15 @@ ASM_FUNC(DarwinFlush)
 // x0=boot_args PA, x1=entry PA, x2=owned PA, x3=owned size, x4=frame buffer
 // PA (0 for none), x5=its size in bytes. EL1 only.
 ASM_FUNC(DarwinEnter)
+.Ldarwin_enter_start:
   msr daifset, #15
-  // Paint a 24x24 green square (BGRA 0xFF00FF00) in the bottom-right corner
-  // (slot 0 of 3: x=width-120, y=height-48; 12px gap, 24px edge margin)
+  mrs x6, ctr_el0
+  ubfx x6, x6, #16, #4
+  mov x7, #4
+  lsl x6, x7, x6
+  sub x7, x6, #1
+  // Paint and flush a 24x24 green square (BGRA 0xFF00FF00) in the bottom-right
+  // corner (slot 0 of 3: x=width-120, y=height-48; 12px gap, 24px edge margin)
   // before cache maintenance, MMU shutdown and the branch to the kernel.
   cbz x4, 2f
   ldr x9, [x0, #0x38]
@@ -51,17 +57,20 @@ ASM_FUNC(DarwinEnter)
   subs x13, x13, #4
   str w12, [x11, x13]
   b.ne 4b
+  dsb sy
+  bic x14, x11, x7
+  add x15, x11, #96
+5:
+  dc civac, x14
+  add x14, x14, x6
+  cmp x14, x15
+  b.lo 5b
   add x11, x11, x9
   subs x10, x10, #1
   b.ne 3b
   dsb sy
 2:
   add x5, x2, x3
-  mrs x6, ctr_el0
-  ubfx x6, x6, #16, #4
-  mov x7, #4
-  lsl x6, x7, x6
-  sub x7, x6, #1
   bic x4, x2, x7
   dsb sy
 1:
@@ -73,6 +82,16 @@ ASM_FUNC(DarwinEnter)
   ic iallu
   dsb sy
   isb
+  // Ensure DarwinEnter's own instructions reach PoC before disabling caches/MMU.
+  adr x8, .Ldarwin_enter_start
+  adr x9, .Ldarwin_enter_end
+  bic x8, x8, x7
+6:
+  dc cvac, x8
+  add x8, x8, x6
+  cmp x8, x9
+  b.lo 6b
+  dsb sy
   mrs x4, sctlr_el1
   bic x4, x4, #1
   bic x4, x4, #4
@@ -83,3 +102,4 @@ ASM_FUNC(DarwinEnter)
   dsb sy
   isb
   br x1
+.Ldarwin_enter_end:

@@ -467,14 +467,14 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
   UINTN      Attempt;
   UINTN      ExtraStride;
 
-  for (Attempt = 0; Attempt < 3; Attempt++) {
+  for (Attempt = 0; Attempt < 16; Attempt++) {
     *Size = *Capacity;
     *Stride = 0;
     Status = gBS->GetMemoryMap (Size, *Map, Key, Stride, &Version);
     if (Status != EFI_BUFFER_TOO_SMALL) { return Status; }
     if (*Map != NULL) { FreePool (*Map); }
     ExtraStride = ((*Stride > sizeof (EFI_MEMORY_DESCRIPTOR)) && (*Stride <= 1024)) ? *Stride : sizeof (EFI_MEMORY_DESCRIPTOR);
-    *Capacity = *Size + 96 * ExtraStride;
+    *Capacity = *Size + 256 * ExtraStride;
     *Map = AllocatePool (*Capacity);
     if (*Map == NULL) { return EFI_OUT_OF_RESOURCES; }
   }
@@ -1605,6 +1605,7 @@ Boot (
     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
     if (EFI_ERROR (Status)) {
       if (Attempt == 0) { goto Fail; }
+      DEBUG ((DEBUG_ERROR, "EBS FAIL(GetMap): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n", (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
       CpuDeadLoop ();
     }
     // No boot service runs between this map and ExitBootServices, so the records and the tables describe the
@@ -1646,6 +1647,7 @@ Boot (
     if ((Excluded != NULL) &&
         !DescribeWindow (Map, MapSize, Stride, Address, WindowSize, HeadSize, Excluded, ExcludedCapacity, Args, &ExcludedCount)) {
       if (Attempt == 0) { Status = EFI_LOAD_ERROR; goto Fail; }
+      DEBUG ((DEBUG_ERROR, "EBS FAIL(DescribeWindow): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n", (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
       CpuDeadLoop ();
     }
     Status = gBS->ExitBootServices (mImage, Key);
@@ -1665,8 +1667,12 @@ Boot (
       DarwinEnter (ArgsAddress, EntryAddress, Address, HeadSize, Video[0], Video[2] * Video[4]);
       CpuDeadLoop ();
     }
-    if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
+    if (Status != EFI_INVALID_PARAMETER) {
+      DEBUG ((DEBUG_ERROR, "EBS FAIL(ExitBootServices): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n", (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
+      CpuDeadLoop ();
+    }
   }
+  DEBUG ((DEBUG_ERROR, "EBS FAIL(Exhausted): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n", (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
   CpuDeadLoop ();
   return EFI_ABORTED;
 Fail:
